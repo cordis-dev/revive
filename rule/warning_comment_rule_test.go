@@ -10,15 +10,12 @@ import (
 
 // TestWarningCommentRule tests the warning-comment rule.
 func TestWarningCommentRule(t *testing.T) {
-	// Initialize the rule
 	r := &rule.WarningCommentRule{}
 
-	// Test that the rule has the expected name
 	if got, want := r.Name(), "warning-comment"; got != want {
 		t.Errorf("r.Name() = %q, want %q", got, want)
 	}
 
-	// Setup a basic test file with various comments
 	testFile := &lint.File{
 		Name: "test.go",
 		AST: makeASTWithComments([]string{
@@ -33,7 +30,6 @@ func TestWarningCommentRule(t *testing.T) {
 		}),
 	}
 
-	// Apply the rule to the test file
 	failures := r.Apply(testFile, nil)
 
 	// We should have 5 failures (TODO, todo, FIXME, TODO in multiline, XXX)
@@ -42,7 +38,6 @@ func TestWarningCommentRule(t *testing.T) {
 		t.Errorf("Expected %d failures, got %d", wantFailures, got)
 	}
 
-	// Check that each failure has the expected message
 	expectedMsg := "warning comment detected, consider resolving the issue"
 	for i, failure := range failures {
 		if failure.Failure != expectedMsg {
@@ -51,25 +46,11 @@ func TestWarningCommentRule(t *testing.T) {
 	}
 }
 
-// Helper function to create an AST with comments
+// makeASTWithComments returns a file holding one comment group per text.
 func makeASTWithComments(commentTexts []string) *ast.File {
-	// This is a simplified version for the test
-	// In real usage, you'd parse actual Go code
 	file := &ast.File{}
-	
-	var comments []*ast.CommentGroup
-	
 	for _, text := range commentTexts {
-		commentGroup := &ast.CommentGroup{
-			List: []*ast.Comment{
-				{
-					Text: text,
-				},
-			},
-		}
-		comments = append(comments, commentGroup)
+		file.Comments = append(file.Comments, &ast.CommentGroup{List: []*ast.Comment{{Text: text}}})
 	}
-	
-	file.Comments = comments
 	return file
 }
