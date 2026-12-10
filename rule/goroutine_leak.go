@@ -18,23 +18,27 @@ import (
 
 // GoroutineLeakRule spots goroutines that can block forever sending on a local unbuffered channel
 // after the function that started them stopped receiving from it.
+//
+// It asks type information what the syntax cannot settle: which function a call reaches, whether a make call makes
+// an unbuffered channel, which calls exit the process, and whether a Wait method is [sync.WaitGroup.Wait].
+// It type-checks a package only the first time one of these questions comes up, and falls back to the syntax
+// where the type information is missing.
 type GoroutineLeakRule struct{}
 
 const goroutineLeakCalleeDepth = 3
 
 // Apply applies the rule to given file.
 func (*GoroutineLeakRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
-	return findGoroutineLeaks(file, false)
-}
-
-// findGoroutineLeaks runs the goroutine-leak checks on file. With typed set, it type-checks the package the first time
-// a function starts a goroutine and calls make, and asks the type information what the syntax can only guess.
-func findGoroutineLeaks(file *lint.File, typed bool) []lint.Failure {
 	// Most files start no goroutine: skip the per-function walks for them.
 	if astutils.SeekNode[*ast.GoStmt](file.AST, isNode[*ast.GoStmt]) == nil {
 		return nil
 	}
-	finder := &goroutineLeakFinder{file: file, typed: typed, imports: importPathsByName(file.AST), reported: map[*ast.GoStmt]bool{}}
+	finder := &goroutineLeakFinder{
+		file:     file,
+		imports:  importPathsByName(file.AST),
+		waits:    map[*ast.CallExpr]bool{},
+		reported: map[*ast.GoStmt]bool{},
+	}
 	ast.Inspect(file.AST, func(node ast.Node) bool {
 		switch n := node.(type) {
 		case *ast.FuncDecl:
@@ -57,13 +61,13 @@ func (*GoroutineLeakRule) Name() string {
 
 type goroutineLeakFinder struct {
 	file     *lint.File
-	typed    bool              // whether to use type information, as goroutine-leak-typed does
 	info     *types.Info       // the package's type information once typesInfo has loaded it
 	imports  map[string]string // import paths by the name the file uses for them
 	decls    map[string][]*ast.FuncDecl
 	declsAt  map[token.Pos]*ast.FuncDecl // the functions in decls by the position of their name
 	callees  []*ast.FuncDecl             // the chain of callees sendsOn is inspecting, at most goroutineLeakCalleeDepth long
 	isMain   bool                        // whether the body being checked is func main, whose return exits the process
+	waits    map[*ast.CallExpr]bool      // whether a call in a spawned function literal waits, by mayBeWaitGroupWait
 	reported map[*ast.GoStmt]bool
 	failures []lint.Failure
 }
@@ -429,7 +433,7 @@ func (f *goroutineLeakFinder) exits(call *ast.CallExpr) bool {
 	}
 	// A package name has no object: one that has is a local declaration shadowing the import.
 	if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Obj == nil {
-		if path, isImport := f.imports[pkg.Name]; isImport {
+		if path, isImport := f.importPath(pkg); isImport {
 			return exitSkippingDefers[path][sel.Sel.Name]
 		}
 	}
@@ -438,12 +442,23 @@ func (f *goroutineLeakFinder) exits(call *ast.CallExpr) bool {
 	if !exitSkippingDefers["log"][sel.Sel.Name] || f.declaredFromTesting(sel.X) {
 		return false
 	}
-	info := f.typesInfo()
-	if info == nil {
-		return false
+	selection, ok := f.typesInfo().Selections[sel]
+	return ok && isNamedType(methodRecv(selection), "log", "Logger")
+}
+
+// importPath returns the path of the package name refers to, if it names an import. In the file being linted the
+// syntax tells, through f.imports; in another file of the package, such as that of a callee, only types do,
+// since its imports can differ.
+func (f *goroutineLeakFinder) importPath(name *ast.Ident) (string, bool) {
+	if file := f.file.AST; file.FileStart <= name.Pos() && name.Pos() < file.FileEnd {
+		path, ok := f.imports[name.Name]
+		return path, ok
 	}
-	selection, ok := info.Selections[sel]
-	return ok && isNamedType(pointee(selection.Recv()), "log", "Logger")
+	pkg, ok := f.typesInfo().Uses[name].(*types.PkgName)
+	if !ok {
+		return "", false
+	}
+	return pkg.Imported().Path(), true
 }
 
 // declaredFromTesting reports whether expr names a parameter or variable declared with a type of package testing,
@@ -471,6 +486,17 @@ func (f *goroutineLeakFinder) declaredFromTesting(expr ast.Expr) bool {
 	return ok && pkg.Obj == nil && f.imports[pkg.Name] == "testing"
 }
 
+// methodRecv returns the receiver type, without a pointer, of the method selection selects: for a method promoted
+// from an embedded field, such as Wait on a struct embedding [sync.WaitGroup], the embedded type that declares it.
+// It returns nil if selection selects a field.
+func methodRecv(selection *types.Selection) types.Type {
+	method, ok := selection.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	return pointee(method.Signature().Recv().Type())
+}
+
 // pointee returns the type t points to, or t if it is not a pointer, with aliases resolved.
 func pointee(t types.Type) types.Type {
 	if pointer, ok := types.Unalias(t).(*types.Pointer); ok {
@@ -479,10 +505,10 @@ func pointee(t types.Type) types.Type {
 	return types.Unalias(t)
 }
 
-// typesInfo returns the package's type information for goroutine-leak-typed, type-checking the package on first use,
-// or nil for goroutine-leak. The information may be partial: imports outside the standard library are not resolved.
+// typesInfo returns the package's type information, type-checking the package on first use. The information may be
+// partial: imports outside the standard library are not resolved.
 func (f *goroutineLeakFinder) typesInfo() *types.Info {
-	if f.typed && f.info == nil {
+	if f.info == nil {
 		_ = f.file.Pkg.TypeCheck() // errors leave partial information, which is still used
 		f.info = f.file.Pkg.TypesInfo()
 	}
@@ -621,11 +647,16 @@ func (f *goroutineLeakFinder) signalsAfterWait(stmt *ast.GoStmt, channel leakCha
 	list := spawned.lit.Body.List
 	wait := slices.IndexFunc(list, func(stmt ast.Stmt) bool {
 		call, ok := stmtExpr(stmt).(*ast.CallExpr)
-		if !ok || len(call.Args) > 0 {
+		if !ok {
 			return false
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "Wait" && f.mayBeWaitGroup(sel)
+		// The same spawn is asked about for each select and channel: check its Wait call once.
+		waits, seen := f.waits[call]
+		if !seen {
+			waits = f.mayBeWaitGroupWait(call, 0)
+			f.waits[call] = waits
+		}
+		return waits
 	})
 	if wait < 0 {
 		return false
@@ -636,15 +667,171 @@ func (f *goroutineLeakFinder) signalsAfterWait(stmt *ast.GoStmt, channel leakCha
 	})
 }
 
-// mayBeWaitGroup reports whether the method sel selects can be [sync.WaitGroup.Wait]: without type information
-// any Wait method can.
-func (f *goroutineLeakFinder) mayBeWaitGroup(sel *ast.SelectorExpr) bool {
-	info := f.typesInfo()
-	if info == nil {
+// mayBeWaitGroupWait reports whether call can wait as [sync.WaitGroup.Wait] does. At depth 0 call must be an X.Wait()
+// call without arguments: that method, a Wait method whose receiver type is unresolved, a Wait() method of an interface
+// or type parameter that a pointer to a [sync.WaitGroup] can satisfy, or a Wait method declared in the package
+// that itself waits before it returns. Deeper, in the body of such a method, any function of the package it calls
+// is followed too, at most goroutineLeakCalleeDepth deep.
+func (f *goroutineLeakFinder) mayBeWaitGroupWait(call *ast.CallExpr, depth int) bool {
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Wait" && len(call.Args) == 0 {
+		selection, ok := f.typesInfo().Selections[sel]
+		if !ok {
+			return true
+		}
+		if selection.Kind() == types.FieldVal {
+			// A field of type func(), as in o.Wait(), can hold the method value wg.Wait.
+			return types.Identical(selection.Type().Underlying(), waitGroupMethods["Wait"])
+		}
+		recv := methodRecv(selection)
+		if isNamedType(recv, "sync", "WaitGroup") {
+			return true
+		}
+		if recv != nil && types.IsInterface(recv) {
+			iface := dispatchedInterface(selection)
+			return iface != nil && waitGroupCanSatisfy(iface)
+		}
+	} else if depth == 0 {
+		return false
+	}
+	decl := f.callee(call)
+	if decl == nil || decl.Body == nil || depth >= goroutineLeakCalleeDepth {
+		return false
+	}
+	return f.waitsOnEveryReturn(decl.Body, depth)
+}
+
+// waitsOnEveryReturn reports whether every path through body that returns makes a call that can wait
+// as [sync.WaitGroup.Wait] does, itself or in a deferred call: a wait under a condition, or after an early return,
+// does not hold back every call. Paths that panic or exit the process do not return.
+func (f *goroutineLeakFinder) waitsOnEveryReturn(body *ast.BlockStmt, depth int) bool {
+	flow := newLeakFlow(body, f.mayReturn)
+	if len(flow.blocks) == 0 {
+		return false
+	}
+	returns := func(p flowPoint) bool {
+		if !p.ends() {
+			return false
+		}
+		if len(p.block.Nodes) > 0 {
+			if stmt, ok := p.block.Nodes[len(p.block.Nodes)-1].(*ast.ExprStmt); ok {
+				if call, ok := stmt.X.(*ast.CallExpr); ok && !f.mayReturn(call) {
+					return false
+				}
+			}
+		}
 		return true
 	}
-	selection, ok := info.Selections[sel]
-	return !ok || isNamedType(pointee(selection.Recv()), "sync", "WaitGroup")
+	waits := func(p flowPoint) bool {
+		return p.index < len(p.block.Nodes) && f.nodeWaits(p.block.Nodes[p.index], depth)
+	}
+	return !flowPoint{flow.blocks[0], 0}.reaches(returns, waits)
+}
+
+// nodeWaits reports whether node, a node of a control-flow graph, makes a call that can wait
+// as [sync.WaitGroup.Wait] does before the function it is part of returns.
+func (f *goroutineLeakFinder) nodeWaits(node ast.Node, depth int) bool {
+	if deferred, ok := node.(*ast.DeferStmt); ok {
+		// A deferred call runs before the function returns.
+		if lit, ok := ast.Unparen(deferred.Call.Fun).(*ast.FuncLit); ok {
+			return f.waitsOnEveryReturn(lit.Body, depth)
+		}
+		return f.mayBeWaitGroupWait(deferred.Call, depth+1)
+	}
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.GoStmt:
+			return false // a Wait in another goroutine does not hold the function back
+		case *ast.FuncLit:
+			return false // a Wait in a function literal need not run before the function returns
+		case *ast.CallExpr:
+			// A function literal called on the spot runs before the call returns.
+			if lit, ok := ast.Unparen(n.Fun).(*ast.FuncLit); ok {
+				found = f.waitsOnEveryReturn(lit.Body, depth) || slices.ContainsFunc(n.Args, func(arg ast.Expr) bool {
+					return f.nodeWaits(arg, depth)
+				})
+				return false
+			}
+			found = f.mayBeWaitGroupWait(n, depth+1)
+		}
+		return !found
+	})
+	return found
+}
+
+// dispatchedInterface returns the interface, or the constraint of the type parameter, whose dynamic value
+// the method selection selects is called on, following embedded struct fields; or nil if there is none.
+func dispatchedInterface(selection *types.Selection) *types.Interface {
+	t := selection.Recv()
+	index := selection.Index()
+	for _, i := range index[:len(index)-1] {
+		fields, ok := pointee(t).Underlying().(*types.Struct)
+		if !ok {
+			return nil
+		}
+		t = fields.Field(i).Type()
+	}
+	iface, _ := pointee(t).Underlying().(*types.Interface)
+	return iface
+}
+
+// waitGroupMethods are the signatures of the methods of a pointer to a [sync.WaitGroup], by name.
+var waitGroupMethods = map[string]*types.Signature{
+	"Add":  types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.Int])), nil, false),
+	"Done": types.NewSignatureType(nil, nil, nil, nil, nil, false),
+	"Wait": types.NewSignatureType(nil, nil, nil, nil, nil, false),
+	"Go": types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewParam(token.NoPos, nil, "",
+		types.NewSignatureType(nil, nil, nil, nil, nil, false))), nil, false),
+}
+
+// waitGroupCanSatisfy reports whether a pointer to a [sync.WaitGroup] has every method of iface
+// and is in its type set.
+func waitGroupCanSatisfy(iface *types.Interface) bool {
+	if !waitGroupInTypeSet(iface) {
+		return false
+	}
+	for method := range iface.Methods() {
+		want, ok := waitGroupMethods[method.Name()]
+		if !ok || !types.Identical(method.Signature(), want) {
+			return false
+		}
+	}
+	return true
+}
+
+// waitGroupInTypeSet reports whether the type terms of iface, a constraint such as interface{ *pool; Wait() },
+// allow a pointer to a [sync.WaitGroup]. An interface with methods only allows any type.
+func waitGroupInTypeSet(iface *types.Interface) bool {
+	if iface.IsMethodSet() {
+		return true
+	}
+	var allows func(t types.Type) bool
+	allows = func(t types.Type) bool {
+		switch t := t.Underlying().(type) {
+		case *types.Interface:
+			return waitGroupInTypeSet(t)
+		case *types.Union:
+			for term := range t.Terms() {
+				if allows(term.Type()) {
+					return true
+				}
+			}
+			return false
+		case *types.Pointer:
+			return isNamedType(types.Unalias(t.Elem()), "sync", "WaitGroup")
+		default:
+			return false
+		}
+	}
+	for embedded := range iface.EmbeddedTypes() {
+		if !allows(embedded) {
+			return false
+		}
+	}
+	return true
 }
 
 // sendsOn reports whether body sends on channel other than as a case of a select that has another case to take instead,
@@ -732,21 +919,20 @@ func (f *goroutineLeakFinder) callee(call *ast.CallExpr) *ast.FuncDecl {
 			return nil // a function of another package
 		}
 		// A method: only types tell which one, as in w.s.send(c).
-		if info := f.typesInfo(); info != nil {
-			switch obj := info.Uses[fun.Sel].(type) {
-			case *types.Func:
-				// Origin is the generic method an instance was made from. The importer has its own file set, so
-				// the position of an imported method can equal that of a function here: the definition must match.
-				origin := obj.Origin()
-				if decl := f.declAt(origin.Pos()); decl != nil && info.Defs[decl.Name] == origin {
-					return decl
-				}
-				return nil
-			case nil:
-				// Unresolved, as with types from imports outside the standard library: guess from the syntax.
-			default:
-				return nil // a field of function type
+		info := f.typesInfo()
+		switch obj := info.Uses[fun.Sel].(type) {
+		case *types.Func:
+			// Origin is the generic method an instance was made from. The importer has its own file set, so
+			// the position of an imported method can equal that of a function here: the definition must match.
+			origin := obj.Origin()
+			if decl := f.declAt(origin.Pos()); decl != nil && info.Defs[decl.Name] == origin {
+				return decl
 			}
+			return nil
+		case nil:
+			// Unresolved, as with types from imports outside the standard library: guess from the syntax.
+		default:
+			return nil // a field of function type
 		}
 		if !ok || receiver.Obj == nil {
 			return nil
@@ -892,8 +1078,8 @@ func paramAt(funcType *ast.FuncType, index int) leakChannel {
 	return nil
 }
 
-// isUnbufferedMake reports whether call makes an unbuffered channel. Without type information, only a channel type
-// written out and a size written as 0 are recognized.
+// isUnbufferedMake reports whether call makes an unbuffered channel. The syntax settles a channel type and a size
+// written out; type information settles named types and constant sizes when it resolves them.
 func (f *goroutineLeakFinder) isUnbufferedMake(call *ast.CallExpr) bool {
 	if len(call.Args) == 0 || len(call.Args) > 2 {
 		return false
@@ -917,9 +1103,6 @@ func (f *goroutineLeakFinder) isUnbufferedMake(call *ast.CallExpr) bool {
 	}
 	// A named type, as in make(IntChan), or a size that is not a literal, as in make(chan int, zero).
 	info := f.typesInfo()
-	if info == nil {
-		return false
-	}
 	made, ok := info.Types[call.Args[0]]
 	if !ok || !made.IsType() {
 		return false

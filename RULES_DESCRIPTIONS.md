@@ -49,7 +49,6 @@ List of all available rules.
 - [function-result-limit](#function-result-limit)
 - [get-return](#get-return)
 - [goroutine-leak](#goroutine-leak)
-- [goroutine-leak-typed](#goroutine-leak-typed)
 - [identical-branches](#identical-branches)
 - [identical-ifelseif-branches](#identical-ifelseif-branches)
 - [identical-ifelseif-conditions](#identical-ifelseif-conditions)
@@ -1253,6 +1252,14 @@ is assumed to run again until it receives, unless the case sets a variable the l
 so a bounded retry or poll loop that gives up after a counted number of passes is not reported.
 In `func main` of package `main`, returning ends the process, so only a channel made again before the `select` runs again counts as a leak,
 and goroutines started in a loop are reported only on a channel made again on each pass of an outer loop.
+The rule uses type information to tell which method a call that is passed the channel reaches (`s.send(c)`),
+that a channel made with a named type (`make(results)`) or a constant size of zero
+(`make(chan int, zero)`) is unbuffered, that a `Wait` call is `sync.WaitGroup.Wait`, a method of the package that calls it,
+or `Wait()` on an interface or type parameter that a `*sync.WaitGroup` can satisfy,
+and that `Fatal`, `Fatalf` or `Fatalln` on a `*log.Logger` exits the process.
+It type-checks a package only when one of its functions starts a goroutine and the syntax cannot settle one of these questions,
+and it falls back to the syntax where the type information is missing, as for types from outside the standard library:
+there, any `Wait()` call is assumed to wait for the senders.
 
 _Configuration_: N/A
 
@@ -1287,64 +1294,6 @@ func fetch(ctx context.Context) ([]byte, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case b := <-results:
-		return b, nil
-	}
-}
-```
-
-## goroutine-leak-typed
-
-_Go version_: 1.0.
-
-_Revive version_: unreleased.
-
-_Description_: The [goroutine-leak](#goroutine-leak) rule, using type information where goroutine-leak guesses from the syntax.
-It reports what goroutine-leak reports, and also:
-
-- channels made with a named channel type (`make(results)`) or a constant size of zero (`make(chan int, zero)`);
-- a `Wait` call that is not `sync.WaitGroup.Wait`, which goroutine-leak trusts to wait for the senders.
-
-It does not report a `select` case that calls `Fatal`, `Fatalf` or `Fatalln` on a `*log.Logger`, since that exits the process.
-It type-checks a package only when one of its functions starts a goroutine and calls `make`.
-It reports each leak goroutine-leak reports a second time, so enable only one of the two.
-
-_Configuration_: N/A
-
-### Examples (goroutine-leak-typed)
-
-Before (violation):
-
-```go
-type results chan []byte
-
-func fetch(ctx context.Context) ([]byte, error) {
-	r := make(results)
-	go func() {
-		r <- download()
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case b := <-r:
-		return b, nil
-	}
-}
-```
-
-After (fixed):
-
-```go
-type results chan []byte
-
-func fetch(ctx context.Context) ([]byte, error) {
-	r := make(results, 1)
-	go func() {
-		r <- download()
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case b := <-r:
 		return b, nil
 	}
 }

@@ -40,7 +40,6 @@
 [rule.function-length]
 [rule.function-result-limit]
 [rule.get-return]
-[rule.goroutine-leak]
 [rule.identical-branches]
 [rule.identical-ifelseif-branches]
 [rule.identical-ifelseif-conditions]

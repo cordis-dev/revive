@@ -1582,7 +1582,7 @@ func loopEndedThroughIndexVariable(tick <-chan time.Time, flags []bool) int {
 }
 
 // Known gap: only exits from the standard library count. The process exits in both cases below, yet each is
-// reported, as an untyped rule cannot tell logger.Fatalf from t.Fatal and does not follow die into log.Fatal.
+// reported, as logger is not a *log.Logger and die is not followed into log.Fatal.
 func knownGapThirdPartyFatal(ctx context.Context, logger interface{ Fatalf(string, ...any) }) int {
 	c := make(chan int)
 	go func() { c <- 1 }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
@@ -1637,24 +1637,6 @@ func knownGapGuardedSendOnlyOnChannel(ctx context.Context) int {
 	}()
 	select {
 	case <-ctx.Done():
-		return 0
-	case v := <-c:
-		return v
-	}
-}
-
-// Known gap: any argument-less Wait before close(done) counts as waiting for the senders, so the done case
-// is trusted though cmd.Wait does not wait for the goroutine sending on c.
-func knownGapUnrelatedWait(cmd interface{ Wait() error }) int {
-	c := make(chan int)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cmd.Wait()
-	}()
-	go func() { c <- 1 }()
-	select {
-	case <-done:
 		return 0
 	case v := <-c:
 		return v
