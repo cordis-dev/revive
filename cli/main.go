@@ -16,6 +16,7 @@ import (
 
 	"github.com/mgechev/revive/config"
 	"github.com/mgechev/revive/internal/timing"
+	"github.com/mgechev/revive/lint"
 	"github.com/mgechev/revive/logging"
 	"github.com/mgechev/revive/revivelib"
 )
@@ -100,18 +101,7 @@ func runRevive(logger *slog.Logger, extraRules ...revivelib.ExtraRule) (int, err
 		return 0, err
 	}
 
-	files := flag.Args()
-	packages := []*revivelib.LintPattern{}
-
-	for _, file := range files {
-		packages = append(packages, revivelib.Include(file))
-	}
-
-	for _, file := range excludePatterns {
-		packages = append(packages, revivelib.Exclude(file))
-	}
-
-	failures, err := revive.Lint(packages...)
+	failures, err := lintTargets(revive)
 	if err != nil {
 		return 0, err
 	}
@@ -128,6 +118,30 @@ func runRevive(logger *slog.Logger, extraRules ...revivelib.ExtraRule) (int, err
 	return exitCode, nil
 }
 
+// lintTargets lints the files -paths-file lists, or else the files and packages given as arguments.
+func lintTargets(revive *revivelib.Revive) (<-chan lint.Failure, error) {
+	files := flag.Args()
+	if pathsFile != nil {
+		if len(files) > 0 {
+			return nil, errors.New("-paths-file cannot be combined with files or packages to lint")
+		}
+		files, err := readPathsFile(*pathsFile)
+		if err != nil {
+			return nil, err
+		}
+		return revive.LintFiles(files, excludePatterns)
+	}
+
+	packages := []*revivelib.LintPattern{}
+	for _, file := range files {
+		packages = append(packages, revivelib.Include(file))
+	}
+	for _, file := range excludePatterns {
+		packages = append(packages, revivelib.Exclude(file))
+	}
+	return revive.Lint(packages...)
+}
+
 var (
 	configPath      string
 	excludePatterns revivelib.ArrayFlags
@@ -135,6 +149,9 @@ var (
 	versionFlag     bool
 	setExitStatus   bool
 	maxOpenFiles    int
+	// pathsFile is the -paths-file value, nil if the flag is not set. Set, even to an empty name
+	// (as an unset shell variable gives), the flag must name a paths file.
+	pathsFile *string
 )
 
 var originalUsage = flag.Usage
@@ -199,6 +216,8 @@ func initConfig() error {
 		versionUsage      = "get revive version"
 		exitStatusUsage   = "set exit status to 1 if any issues are found, overwrites error-code and warning-code in config"
 		maxOpenFilesUsage = "maximum number of open files at the same time"
+		pathsFileUsage    = "`file` listing the Go files to lint as NUL-separated paths relative to the working directory, " +
+			"instead of files or packages as arguments; missing files are skipped (e.g. -paths-file paths.bin)"
 	)
 
 	defaultConfigPath := buildDefaultConfigPath()
@@ -209,6 +228,10 @@ func initConfig() error {
 	flag.BoolVar(&versionFlag, "version", false, versionUsage)
 	flag.BoolVar(&setExitStatus, "set_exit_status", false, exitStatusUsage)
 	flag.IntVar(&maxOpenFiles, "max_open_files", 0, maxOpenFilesUsage)
+	flag.Func("paths-file", pathsFileUsage, func(name string) error {
+		pathsFile = &name
+		return nil
+	})
 
 	flag.CommandLine.Init(os.Args[0], flag.ContinueOnError)
 	return flag.CommandLine.Parse(os.Args[1:])

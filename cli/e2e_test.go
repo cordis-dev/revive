@@ -82,6 +82,7 @@ func TestRevive(t *testing.T) {
 		xdgConfig    string // revive.toml in $XDG_CONFIG_HOME
 		wantExitCode int
 		wantStdout   []string // substrings; no entry means stdout must be empty
+		noStdout     []string // substrings stdout must not contain
 		wantStderr   []string // substrings
 	}{
 		{
@@ -183,6 +184,46 @@ severity = "error"`,
 			args: []string{"-set_exit_status", "-exclude", "bad.go", "-exclude", "clean.go", "./..."},
 		},
 		{
+			name:       "paths file lints the listed files that exist",
+			args:       []string{"-paths-file", "paths.bin"},
+			wantStdout: []string{"bad.go:3:1: exported function Bad should have comment or be unexported"},
+			// Linted together, bad.go and clean.go have a package comment; ../testdata/bad.go is outside, so not linted.
+			noStdout: []string{"should have a package comment", filepath.FromSlash("../testdata/bad.go")},
+		},
+		{
+			name:         "empty paths file name",
+			args:         []string{"-paths-file", ""},
+			wantExitCode: 1,
+			wantStderr:   []string{"reading the paths file"},
+		},
+		{
+			name: "paths file without Go files lints nothing",
+			args: []string{"-set_exit_status", "-paths-file", "no-go-paths.bin"},
+		},
+		{
+			name:       "paths file of one path ending in a line break",
+			args:       []string{"-paths-file", "line-path.bin"},
+			wantStdout: []string{"bad.go:3:1: exported function Bad should have comment or be unexported"},
+		},
+		{
+			name:         "paths file split by line breaks",
+			args:         []string{"-paths-file", "lines-paths.bin"},
+			wantExitCode: 1,
+			wantStderr:   []string{"paths file lines-paths.bin has line breaks but no NUL separators"},
+		},
+		{
+			name:         "paths file with files to lint",
+			args:         []string{"-paths-file", "paths.bin", "bad.go"},
+			wantExitCode: 1,
+			wantStderr:   []string{"-paths-file cannot be combined with files or packages to lint"},
+		},
+		{
+			name:         "missing paths file",
+			args:         []string{"-paths-file", "missing.bin"},
+			wantExitCode: 1,
+			wantStderr:   []string{"reading the paths file"},
+		},
+		{
 			name:       "max open files",
 			args:       []string{"-max_open_files", "1", "bad.go"},
 			wantStdout: []string{"bad.go:3:1: exported function Bad should have comment or be unexported"},
@@ -198,7 +239,7 @@ severity = "error"`,
 			name:       "help",
 			args:       []string{"-help"},
 			wantStdout: []string{"Example:"},
-			wantStderr: []string{"-config", "-exclude", "-formatter", "-max_open_files", "-set_exit_status", "-version"},
+			wantStderr: []string{"-config", "-exclude", "-formatter", "-max_open_files", "-paths-file", "-set_exit_status", "-version"},
 		},
 		{
 			name:       "json formatter",
@@ -244,6 +285,11 @@ severity = "error"`,
 			for _, w := range tt.wantStdout {
 				if !strings.Contains(got.stdout, w) {
 					t.Errorf("stdout = %q, want it to contain %q", got.stdout, w)
+				}
+			}
+			for _, w := range tt.noStdout {
+				if strings.Contains(got.stdout, w) {
+					t.Errorf("stdout = %q, want it not to contain %q", got.stdout, w)
 				}
 			}
 			for _, w := range tt.wantStderr {

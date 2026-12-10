@@ -1,6 +1,9 @@
 package revivelib_test
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,6 +35,79 @@ func TestReviveLint(t *testing.T) {
 	got := len(failureList)
 	if got != expected {
 		t.Fatalf("Expected failures to have %d failures, but it has %d.", expected, got)
+	}
+}
+
+func TestReviveLintFiles(t *testing.T) {
+	tests := []struct {
+		name     string
+		files    []string
+		excludes []string
+		want     []string
+	}{
+		{
+			name: "no files",
+		},
+		{
+			// clean.go has the package comment bad.go lacks, so only linted together does the package have one.
+			name:  "files of one directory are one package",
+			files: []string{"../cli/testdata/bad.go", "../cli/testdata/clean.go"},
+			want:  []string{"exported function Bad should have comment or be unexported"},
+		},
+		{
+			name:  "a file listed twice, spelled two ways, is linted once",
+			files: []string{"../cli/testdata/bad.go", "../cli/testdata/./bad.go", "../cli/testdata/clean.go"},
+			want:  []string{"exported function Bad should have comment or be unexported"},
+		},
+		{
+			name:     "an exclude pattern matches a file spelled another way",
+			files:    []string{"../cli/testdata/bad.go", "../cli/testdata/clean.go"},
+			excludes: []string{"./../cli/testdata/bad.go"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := lintFilesMessages(t, tt.files, tt.excludes)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("failures = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReviveLintFilesSkipsBuildIgnoredFiles(t *testing.T) {
+	dir := t.TempDir()
+	lib := filepath.Join(dir, "p.go")
+	gen := filepath.Join(dir, "gen.go")
+	writeFile(t, lib, "// Package p is a library.\npackage p\n\nfunc G() {}\n")
+	// Linted with p.go, this generator would make p a main package, whose exported functions need no comment.
+	writeFile(t, gen, "//go:build ignore\n\npackage main\n\nfunc main() {}\n")
+
+	got := lintFilesMessages(t, []string{lib, gen}, nil)
+	want := []string{"exported function G should have comment or be unexported"}
+	if !slices.Equal(got, want) {
+		t.Errorf("failures = %q, want %q", got, want)
+	}
+}
+
+// lintFilesMessages returns the messages of the failures LintFiles finds in files.
+func lintFilesMessages(t *testing.T, files, excludes []string) []string {
+	t.Helper()
+	failures, err := getMockRevive(t).LintFiles(files, excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	for failure := range failures {
+		messages = append(messages, failure.Failure)
+	}
+	return messages
+}
+
+func writeFile(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -4,9 +4,11 @@ package revivelib
 import (
 	"flag"
 	"fmt"
+	"go/build"
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -87,23 +89,96 @@ func (r *Revive) Lint(patterns ...*LintPattern) (<-chan lint.Failure, error) {
 		}
 	}
 
-	if len(excludePatterns) == 0 { // if no excludes were set
-		excludePatterns = r.config.Exclude // use those from the configuration
+	return r.lintResolved(func() ([][]string, error) {
+		return getPackages(includePatterns, r.excludes(excludePatterns))
+	})
+}
+
+// LintFiles lints the given Go files, skipping those the exclude patterns match. Unlike [Revive.Lint],
+// which lints each file it is given alone, it lints the files of one directory together as one package,
+// as [Revive.Lint] lints a directory. Given no files, it lints nothing. The files must exist.
+func (r *Revive) LintFiles(files, excludePatterns []string) (<-chan lint.Failure, error) {
+	if len(files) == 0 {
+		failures := make(chan lint.Failure)
+		close(failures)
+		return failures, nil
 	}
 
-	// by default if no excludes exclude vendor
-	if len(excludePatterns) == 0 {
-		excludePatterns = []string{"vendor/..."}
-	}
+	return r.lintResolved(func() ([][]string, error) {
+		// The file names are not trimmed, as patterns are: a file name may start or end with a space.
+		// dots lists each file once, as cleanPaths spells it.
+		resolved, err := dots.ResolvePackages(cleanPaths(files), cleanPaths(normalizeSplit(r.excludes(excludePatterns))))
+		if err != nil {
+			return nil, err
+		}
+		return groupByDir(resolved), nil
+	})
+}
 
+// lintResolved lints the packages resolve returns, timing their resolution.
+func (r *Revive) lintResolved(resolve func() ([][]string, error)) (<-chan lint.Failure, error) {
 	donePackages := timing.Track(r.logger, "package-resolution")
-	packages, err := getPackages(includePatterns, excludePatterns)
+	packages, err := resolve()
 	if err != nil {
 		donePackages("error", err)
 		return nil, fmt.Errorf("linting - getting packages: %w", err)
 	}
 	donePackages("packages", len(packages), "files", timing.Value(func() any { return countFiles(packages) }))
 
+	return r.lintPackages(packages)
+}
+
+// excludes returns the exclude patterns to apply: the given ones, else those of the configuration, else vendor/...
+func (r *Revive) excludes(excludePatterns []string) []string {
+	if len(excludePatterns) == 0 {
+		excludePatterns = r.config.Exclude
+	}
+	if len(excludePatterns) == 0 {
+		excludePatterns = []string{"vendor/..."}
+	}
+	return excludePatterns
+}
+
+// cleanPaths returns the paths cleaned, as dots gives the files of a directory it resolves, so that dots matches
+// a file to an exclude pattern however both are spelled: sub/a.go, ./sub/a.go and, on Windows, sub\a.go.
+// Patterns with ... are left alone, as dots recognizes them by their forward slashes.
+func cleanPaths(paths []string) []string {
+	cleaned := make([]string, len(paths))
+	for i, p := range paths {
+		cleaned[i] = p
+		if !strings.Contains(p, "...") {
+			cleaned[i] = filepath.Clean(p)
+		}
+	}
+	return cleaned
+}
+
+// groupByDir merges the files of packages into one package per directory, in the order the directories first appear.
+// As in a directory, it drops files that build constraints exclude: a //go:build ignore generator in package main
+// would make the whole package a main package, and files for other platforms would redeclare each other's declarations.
+func groupByDir(packages [][]string) [][]string {
+	index := map[string]int{}
+	var grouped [][]string
+	for _, files := range packages {
+		for _, file := range files {
+			dir := filepath.Dir(file)
+			// A file that cannot be read is kept, so that linting it reports why.
+			if match, err := build.Default.MatchFile(dir, filepath.Base(file)); err == nil && !match {
+				continue
+			}
+			n, ok := index[dir]
+			if !ok {
+				n = len(grouped)
+				index[dir] = n
+				grouped = append(grouped, nil)
+			}
+			grouped[n] = append(grouped[n], file)
+		}
+	}
+	return grouped
+}
+
+func (r *Revive) lintPackages(packages [][]string) (<-chan lint.Failure, error) {
 	revive := lint.New(func(file string) ([]byte, error) {
 		contents, err := os.ReadFile(file) //nolint:gosec // ignore G304: potential file inclusion via variable
 		if err != nil {

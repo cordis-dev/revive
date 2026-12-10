@@ -251,6 +251,9 @@ If no exclusion patterns are specified, `vendor/...` will be excluded by default
   - `stylish` - formats the failures in a table. Keep in mind that it doesn't stream the output so it might be perceived as slower compared to others.
   - `checkstyle` - outputs the failures in XML format compatible with that of Java's [Checkstyle](https://checkstyle.org/).
 - `-max_open_files` -  maximum number of open files at the same time. Defaults to unlimited.
+- `-paths-file [PATH]` - file listing the Go files to lint as NUL-separated paths relative to the working directory
+(e.g. from `git ls-files -z`), instead of files or packages as arguments, so a list of any length needs no command line room.
+Paths outside the working directory and missing files are skipped; a list with no files lints nothing.
 - `-set_exit_status` - set exit status to 1 if any issues are found, overwrites `error-code` and `warning-code` in config.
 - `-version` - get revive version.
 
