@@ -63,6 +63,7 @@ warning-code = 1
     disabled = true
 [rule.function-result-limit]
 [rule.get-return]
+[rule.goroutine-leak]
 [rule.identical-branches]
 [rule.identical-ifelseif-branches]
 [rule.identical-ifelseif-conditions]

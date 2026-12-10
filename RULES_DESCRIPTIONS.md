@@ -48,6 +48,8 @@ List of all available rules.
 - [function-length](#function-length)
 - [function-result-limit](#function-result-limit)
 - [get-return](#get-return)
+- [goroutine-leak](#goroutine-leak)
+- [goroutine-leak-typed](#goroutine-leak-typed)
 - [identical-branches](#identical-branches)
 - [identical-ifelseif-branches](#identical-ifelseif-branches)
 - [identical-ifelseif-conditions](#identical-ifelseif-conditions)
@@ -1227,6 +1229,126 @@ _Description_: Warns on getters that do not yield any result.
 Typically, functions with names prefixed with _Get_ are supposed to return a value.
 
 _Configuration_: N/A
+
+## goroutine-leak
+
+_Go version_: 1.0.
+
+_Revive version_: unreleased.
+
+_Description_: Spots goroutines that can block forever sending on a local unbuffered channel
+after the function that started them stopped receiving from it.
+The rule reports two cases:
+
+- the function receives from the channel in a `select` that can take another case first
+  (for example `ctx.Done()` or `time.After`) and then never drains the channel;
+- goroutines started in a loop send on the channel, but the function receives only once each time it makes the channel,
+  and never in a `select` (loop senders are not counted when a `select` receives from the channel).
+
+A leaked goroutine keeps its stack and everything it references, and keeps holding any lock it took.
+The rule follows the channel into functions and methods of the same package up to three calls deep.
+A send that is itself a case of a `select` with another case is treated as safe.
+A `select` inside a loop with a condition or a `range` clause (`for i := 0; i < n; i++`, `for !done`, `for range ticker.C`)
+is assumed to run again until it receives, unless the case sets a variable the loop condition reads,
+so a bounded retry or poll loop that gives up after a counted number of passes is not reported.
+In `func main` of package `main`, returning ends the process, so only a channel made again before the `select` runs again counts as a leak,
+and goroutines started in a loop are reported only on a channel made again on each pass of an outer loop.
+
+_Configuration_: N/A
+
+### Examples (goroutine-leak)
+
+Before (violation):
+
+```go
+func fetch(ctx context.Context) ([]byte, error) {
+	results := make(chan []byte)
+	go func() {
+		results <- download()
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case b := <-results:
+		return b, nil
+	}
+}
+```
+
+After (fixed):
+
+```go
+func fetch(ctx context.Context) ([]byte, error) {
+	results := make(chan []byte, 1)
+	go func() {
+		results <- download()
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case b := <-results:
+		return b, nil
+	}
+}
+```
+
+## goroutine-leak-typed
+
+_Go version_: 1.0.
+
+_Revive version_: unreleased.
+
+_Description_: The [goroutine-leak](#goroutine-leak) rule, using type information where goroutine-leak guesses from the syntax.
+It reports what goroutine-leak reports, and also:
+
+- channels made with a named channel type (`make(results)`) or a constant size of zero (`make(chan int, zero)`);
+- a `Wait` call that is not `sync.WaitGroup.Wait`, which goroutine-leak trusts to wait for the senders.
+
+It does not report a `select` case that calls `Fatal`, `Fatalf` or `Fatalln` on a `*log.Logger`, since that exits the process.
+It type-checks a package only when one of its functions starts a goroutine and calls `make`.
+It reports each leak goroutine-leak reports a second time, so enable only one of the two.
+
+_Configuration_: N/A
+
+### Examples (goroutine-leak-typed)
+
+Before (violation):
+
+```go
+type results chan []byte
+
+func fetch(ctx context.Context) ([]byte, error) {
+	r := make(results)
+	go func() {
+		r <- download()
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case b := <-r:
+		return b, nil
+	}
+}
+```
+
+After (fixed):
+
+```go
+type results chan []byte
+
+func fetch(ctx context.Context) ([]byte, error) {
+	r := make(results, 1)
+	go func() {
+		r <- download()
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case b := <-r:
+		return b, nil
+	}
+}
+```
 
 ## identical-branches
 
