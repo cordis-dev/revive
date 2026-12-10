@@ -82,6 +82,7 @@ Every measurement is a `phase completed` record carrying a `phase` and a `durati
 | `package-resolution` | once | expanding the given patterns into packages and files |
 | `go-version-detection` | once | locating `go.mod` files and detecting the Go version of every package |
 | `package-read-parse` | per package | reading the files and parsing them into ASTs, including waiting for a `-max_open_files` slot |
+| `import-prefetch` | per package | before its type check, waiting until every package is parsed and the export data of their imports is found |
 | `type-check` | per package | type checking, triggered lazily by the first typed rule |
 | `scan-sortable` | per package | collecting the types implementing `sort.Interface` |
 | `package-lint` | per package | the whole package: read, parse, type check, and all rules |

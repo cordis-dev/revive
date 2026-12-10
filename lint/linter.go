@@ -3,6 +3,7 @@ package lint
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
 	"go/token"
 	"log/slog"
 	"os"
@@ -128,12 +129,13 @@ func (l *Linter) Lint(packages [][]string, ruleSet []Rule, config Config) (<-cha
 	}
 
 	doneLint := timing.Track(l.logger, "lint")
+	imports := newImportBatch(len(packages))
 	var wg errgroup.Group
 	for n := range packages {
 		wg.Go(func() error {
 			pkg := packages[n]
 			gover := perPkgVersions[n]
-			if err := l.lintPackage(pkg, gover, ruleSet, config, failures); err != nil {
+			if err := l.lintPackage(pkg, gover, ruleSet, config, imports, failures); err != nil {
 				return fmt.Errorf("error during linting: %w", err)
 			}
 			return nil
@@ -153,7 +155,16 @@ func (l *Linter) Lint(packages [][]string, ruleSet []Rule, config Config) (<-cha
 	return failures, nil
 }
 
-func (l *Linter) lintPackage(filenames []string, gover *goversion.Version, ruleSet []Rule, config Config, failures chan Failure) error {
+func (l *Linter) lintPackage(
+	filenames []string, gover *goversion.Version, ruleSet []Rule, config Config, imports *importBatch, failures chan Failure,
+) error {
+	// Type checks wait until every package added its imports, even one that fails or has nothing to lint.
+	added := false
+	defer func() {
+		if !added {
+			imports.add(nil, nil)
+		}
+	}()
 	if len(filenames) == 0 {
 		return nil
 	}
@@ -203,6 +214,14 @@ func (l *Linter) lintPackage(filenames []string, gover *goversion.Version, ruleS
 	if len(pkg.files) == 0 {
 		return nil
 	}
+
+	astFiles := make([]*ast.File, 0, len(pkg.files))
+	for _, file := range pkg.files {
+		astFiles = append(astFiles, file.AST)
+	}
+	imports.add(pkg.fset, astFiles)
+	added = true
+	pkg.imports = imports
 
 	return pkg.lint(ruleSet, config, failures)
 }
