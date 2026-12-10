@@ -1,0 +1,45 @@
+# Revive with the Go toolchain that typed rules need.
+#
+# Typed rules type-check against the standard library's export data, which revive gets by running
+# `go list -export` with the toolchain it was built with. The image built from Dockerfile has no toolchain,
+# so typed rules get no type information there. This image keeps the toolchain, and compiles the standard
+# library's export data into its build cache when it is built, so that a run does not compile it first.
+#
+# Build in this directory, with the dots fork as the named build context "dots":
+#
+#   podman build -f Dockerfile.toolchain --build-context dots=../dots -t revive-toolchain .
+#
+# Lint a project mounted at /src (the working directory):
+#
+#   podman run --rm -v "$PWD:/src:ro" revive-toolchain -config revive.toml ./...
+#
+# Only standard library imports get type information: packages of the linted module and its dependencies
+# are not type-checked against, as when revive runs outside a container.
+
+# The build and the run must use the same toolchain: GOROOT and the cache keys of the export data depend on it.
+ARG GO_VERSION=1.27.5
+
+FROM docker.io/library/golang:${GO_VERSION}-alpine AS build
+
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false
+
+WORKDIR /build/revive
+COPY --from=dots . /build/dots
+COPY . .
+RUN go mod edit -replace github.com/revive-lint/dots=/build/dots \
+    && go build -o /out/revive .
+
+FROM docker.io/library/golang:${GO_VERSION}-alpine
+
+# CGO_ENABLED stays unset: revive would skip the files that need cgo if it were 0. The go command turns cgo off
+# by itself when the cache is filled and when revive runs, as the image has no C compiler, so the cache keys match.
+ENV GOTOOLCHAIN=local GOROOT=/usr/local/go GOCACHE=/var/cache/go-build
+
+# Writable for any user, as go list records when it uses a cache entry.
+RUN go list -e -export -deps std > /dev/null \
+    && chmod -R a+rwX "$GOCACHE"
+
+COPY --from=build /out/revive /usr/local/bin/revive
+
+WORKDIR /src
+ENTRYPOINT ["revive"]
