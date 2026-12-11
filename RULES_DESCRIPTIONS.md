@@ -82,6 +82,7 @@ List of all available rules.
 - [redundant-build-tag](#redundant-build-tag)
 - [redundant-import-alias](#redundant-import-alias)
 - [redundant-test-main-exit](#redundant-test-main-exit)
+- [retry-request-body](#retry-request-body)
 - [string-format](#string-format)
 - [string-of-int](#string-of-int)
 - [struct-tag](#struct-tag)
@@ -2316,6 +2317,94 @@ since exiting with another status is the only way to fail the test binary when s
 _Configuration_: N/A
 
 _Note_: This rule is irrelevant for Go 1.14-.
+
+## retry-request-body
+
+_Go version_: 1.0.
+
+_Revive version_: unreleased.
+
+_Description_: Spots a retry that sends the same `*http.Request` again without giving it a fresh body.
+The first send reads the body to the end and closes it, so the retry sends an empty body,
+or fails with `http: ContentLength=N with Body length 0`. A retried `POST`, `PUT` or `PATCH` reaches the server without its body,
+while a `GET` works, so the bug hides until a request with a body is retried.
+In a function, the rule reports a retry: a send of a request variable that can run after an earlier send of the same variable,
+with no fresh body in between. A retry is:
+
+- `rt.RoundTrip(req)` on any `http.RoundTripper`, or `c.Do(req)` on an `*http.Client`, in a loop that can run it again,
+  as in `for shouldRetry(resp, err) { resp, err = rt.RoundTrip(req) }`;
+- a recursive call of the function that passes the request on as the same parameter, after a `RoundTrip` or `Do` call sent it,
+  as in `return rt.roundTrip(req, retry-1)`.
+
+It does not report:
+
+- a retry after the code renews the body: it assigns `req.Body`, calls `req.GetBody`, rewinds with `Seek` the reader set as the body,
+  or assigns `req` another request, as one built inside the loop, in a function literal it calls, or through `&req` passed to a call;
+  `req = req.Clone(ctx)` and `req = req.WithContext(ctx)` do not count: the copy shares the body that the first send read,
+  so a send of such a copy, as in `r := req.Clone(ctx); rt.RoundTrip(r)`, counts as a send of `req`;
+- a request built in the function with no body, as by `http.NewRequest(http.MethodGet, url, nil)` or with `http.NoBody`,
+  or by `http.NewRequest` for a `GET` or `HEAD`, or by a helper called with `nil`, `http.NoBody`, or a `GET` or `HEAD` method,
+  as in `a.newRequest("GET", url, nil)`;
+- a function that checks the body before it retries: one that reads `req.Body` or `req.GetBody` anywhere,
+  as in `if req.Body != nil { return resp, err }`, or tests `req.Method` or `req.ContentLength`, as in `if req.Method != http.MethodGet`;
+- a function that passes the request to a function that may renew or check its body: one from another package,
+  or one of the package that reads its `Body`, `GetBody`, `Method` or `ContentLength`;
+- two sends of different request values;
+- two sends in a row, outside a loop: tests often send a request twice to a fake transport, which never reads the body;
+- a send in a benchmark, which sends one request over and over, often to a fake transport.
+
+The rule uses type information to tell that a variable is an `*http.Request` and that `Do` is the method of `*http.Client`,
+and to find the function a method call reaches. It type-checks a package only when the syntax cannot tell,
+and it stays silent where the type information is missing: there, only a parameter declared as `*http.Request`
+or a variable defined by `http.NewRequest` or `http.NewRequestWithContext` is taken for a request,
+and only `Do` on `http.DefaultClient` or on a variable declared as an `*http.Client` for a send.
+
+The rule accepts these misses:
+
+- a single retry outside a loop, as in `if err != nil { resp, err = c.Do(req) }`;
+- a retry through a helper that calls a function literal more than once, as in `backoff.Retry(func() error { _, err := c.Do(req); return err })`;
+- `Do` on a value of another type, such as an interface that an `*http.Client` satisfies;
+- a request reached through a field or an expression, as in `c.Do(job.req)`;
+- a request passed to a logging call, such as `log.Printf("%v", req)`, which the rule takes for one that may renew the body.
+
+_Configuration_: N/A
+
+### Examples (retry-request-body)
+
+Before (violation):
+
+```go
+func (rt *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.next.RoundTrip(req)
+	for i := 0; i < 3 && err != nil; i++ {
+		resp, err = rt.next.RoundTrip(req)
+	}
+	return resp, err
+}
+```
+
+After (fixed):
+
+```go
+func (rt *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.next.RoundTrip(req)
+	for i := 0; i < 3 && err != nil; i++ {
+		if req.Body != nil && req.Body != http.NoBody {
+			if req.GetBody == nil {
+				return resp, err // the body cannot be sent again
+			}
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return resp, err
+			}
+			req = req.Clone(req.Context())
+			req.Body = body
+		}
+		resp, err = rt.next.RoundTrip(req)
+	}
+	return resp, err
+}
+```
 
 ## string-format
 

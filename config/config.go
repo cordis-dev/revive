@@ -129,6 +129,7 @@ var allRules = append([]lint.Rule{
 	&rule.MarshalReceiverRule{},
 	&rule.GoroutineLeakRule{},
 	&rule.DeferredFinalWriteRule{},
+	&rule.RetryRequestBodyRule{},
 }, defaultRules...)
 
 // AllRules returns a copy of the list of all rules registered in revive.
