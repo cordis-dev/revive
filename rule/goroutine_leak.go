@@ -3,7 +3,6 @@ package rule
 import (
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -12,15 +11,14 @@ import (
 	"golang.org/x/tools/go/cfg"
 
 	"github.com/mgechev/revive/internal/astutils"
-	"github.com/mgechev/revive/internal/typeparams"
 	"github.com/mgechev/revive/lint"
 )
 
 // GoroutineLeakRule spots goroutines that can block forever sending on a local unbuffered channel
 // after the function that started them stopped receiving from it.
 //
-// It asks type information what the syntax cannot settle: which function a call reaches, whether a make call makes
-// an unbuffered channel, which calls exit the process, and whether a Wait method is [sync.WaitGroup.Wait].
+// It asks type information what the syntax cannot settle: which function a call reaches,
+// which calls exit the process, and whether a Wait method is [sync.WaitGroup.Wait].
 // It type-checks a package only the first time one of these questions comes up, and falls back to the syntax
 // where the type information is missing.
 type GoroutineLeakRule struct{}
@@ -337,39 +335,25 @@ func (f *goroutineLeakFinder) leavesBlock(list []ast.Stmt) bool {
 }
 
 // maxClauseSends returns the largest sendCount of the clauses in body, one of which runs.
-// A clause that ends in fallthrough also runs the body of the next clause.
 func (f *goroutineLeakFinder) maxClauseSends(body *ast.BlockStmt, channel leakChannel) int {
-	sends, next := 0, 0 // next: the sends of the following clause's body and the bodies it falls through to
-	for _, clause := range slices.Backward(body.List) {
+	sends := 0
+	for _, clause := range body.List {
 		caseClause, ok := clause.(*ast.CaseClause)
 		if !ok {
 			sends = max(sends, f.sendCount(clause, channel))
 			continue
 		}
-		fallsThrough := 0
-		if len(caseClause.Body) > 0 {
-			if branch, ok := caseClause.Body[len(caseClause.Body)-1].(*ast.BranchStmt); ok && branch.Tok == token.FALLTHROUGH {
-				fallsThrough = next
-			}
-		}
-		// Count the body once: counting it again for sends would double the work at every nested switch.
-		next = f.listSendCount(caseClause.Body, channel) + fallsThrough
-		exprSends := 0
+		clauseSends := f.listSendCount(caseClause.Body, channel)
 		for _, expr := range caseClause.List {
-			exprSends += f.sendCount(expr, channel)
+			clauseSends += f.sendCount(expr, channel)
 		}
-		sends = max(sends, exprSends+next)
+		sends = max(sends, clauseSends)
 	}
 	return min(sends, 2)
 }
 
 // calleeSendCount returns the sendCount of the function call calls with channel, or 0 if callSends cannot see it.
-// A recursive call counts as one send: it sends as often as the function being counted, which sends at least once.
 func (f *goroutineLeakFinder) calleeSendCount(call *ast.CallExpr, channel leakChannel) int {
-	if slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return isChannelIdent(arg, channel) }) &&
-		slices.Contains(f.callees, f.callee(call)) {
-		return 1
-	}
 	sends := 0
 	f.inCallee(call, channel, func(body *ast.BlockStmt, param leakChannel) {
 		sends = f.sendCount(body, param)
@@ -431,8 +415,7 @@ func (f *goroutineLeakFinder) exits(call *ast.CallExpr) bool {
 	if !ok {
 		return false
 	}
-	// A package name has no object: one that has is a local declaration shadowing the import.
-	if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Obj == nil {
+	if pkg, ok := sel.X.(*ast.Ident); ok {
 		if path, isImport := f.importPath(pkg); isImport {
 			return exitSkippingDefers[path][sel.Sel.Name]
 		}
@@ -667,171 +650,34 @@ func (f *goroutineLeakFinder) signalsAfterWait(stmt *ast.GoStmt, channel leakCha
 	})
 }
 
-// mayBeWaitGroupWait reports whether call can wait as [sync.WaitGroup.Wait] does. At depth 0 call must be an X.Wait()
-// call without arguments: that method, a Wait method whose receiver type is unresolved, a Wait() method of an interface
-// or type parameter that a pointer to a [sync.WaitGroup] can satisfy, or a Wait method declared in the package
-// that itself waits before it returns. Deeper, in the body of such a method, any function of the package it calls
-// is followed too, at most goroutineLeakCalleeDepth deep.
+// mayBeWaitGroupWait reports whether call is an X.Wait() call that can wait as [sync.WaitGroup.Wait] does: that method,
+// a Wait method whose receiver type is unresolved, or a Wait method of the package that makes such a call in one of
+// its top-level statements, as func (p *pool) Wait() { p.wg.Wait() } or return p.g.Wait(), at most
+// goroutineLeakCalleeDepth deep.
 func (f *goroutineLeakFinder) mayBeWaitGroupWait(call *ast.CallExpr, depth int) bool {
-	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Wait" && len(call.Args) == 0 {
-		selection, ok := f.typesInfo().Selections[sel]
-		if !ok {
-			return true
-		}
-		if selection.Kind() == types.FieldVal {
-			// A field of type func(), as in o.Wait(), can hold the method value wg.Wait.
-			return types.Identical(selection.Type().Underlying(), waitGroupMethods["Wait"])
-		}
-		recv := methodRecv(selection)
-		if isNamedType(recv, "sync", "WaitGroup") {
-			return true
-		}
-		if recv != nil && types.IsInterface(recv) {
-			iface := dispatchedInterface(selection)
-			return iface != nil && waitGroupCanSatisfy(iface)
-		}
-	} else if depth == 0 {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Wait" || len(call.Args) != 0 {
 		return false
+	}
+	selection, ok := f.typesInfo().Selections[sel]
+	if !ok {
+		return true
+	}
+	if isNamedType(methodRecv(selection), "sync", "WaitGroup") {
+		return true
 	}
 	decl := f.callee(call)
-	if decl == nil || decl.Body == nil || depth >= goroutineLeakCalleeDepth {
+	if depth >= goroutineLeakCalleeDepth || decl == nil || decl.Body == nil {
 		return false
 	}
-	return f.waitsOnEveryReturn(decl.Body, depth)
-}
-
-// waitsOnEveryReturn reports whether every path through body that returns makes a call that can wait
-// as [sync.WaitGroup.Wait] does, itself or in a deferred call: a wait under a condition, or after an early return,
-// does not hold back every call. Paths that panic or exit the process do not return.
-func (f *goroutineLeakFinder) waitsOnEveryReturn(body *ast.BlockStmt, depth int) bool {
-	flow := newLeakFlow(body, f.mayReturn)
-	if len(flow.blocks) == 0 {
-		return false
-	}
-	returns := func(p flowPoint) bool {
-		if !p.ends() {
-			return false
+	return slices.ContainsFunc(decl.Body.List, func(stmt ast.Stmt) bool {
+		expr := stmtExpr(stmt)
+		if ret, ok := stmt.(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			expr = ret.Results[0] // as in return p.g.Wait()
 		}
-		if len(p.block.Nodes) > 0 {
-			if stmt, ok := p.block.Nodes[len(p.block.Nodes)-1].(*ast.ExprStmt); ok {
-				if call, ok := stmt.X.(*ast.CallExpr); ok && !f.mayReturn(call) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	waits := func(p flowPoint) bool {
-		return p.index < len(p.block.Nodes) && f.nodeWaits(p.block.Nodes[p.index], depth)
-	}
-	return !flowPoint{flow.blocks[0], 0}.reaches(returns, waits)
-}
-
-// nodeWaits reports whether node, a node of a control-flow graph, makes a call that can wait
-// as [sync.WaitGroup.Wait] does before the function it is part of returns.
-func (f *goroutineLeakFinder) nodeWaits(node ast.Node, depth int) bool {
-	if deferred, ok := node.(*ast.DeferStmt); ok {
-		// A deferred call runs before the function returns.
-		if lit, ok := ast.Unparen(deferred.Call.Fun).(*ast.FuncLit); ok {
-			return f.waitsOnEveryReturn(lit.Body, depth)
-		}
-		return f.mayBeWaitGroupWait(deferred.Call, depth+1)
-	}
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		switch n := n.(type) {
-		case *ast.GoStmt:
-			return false // a Wait in another goroutine does not hold the function back
-		case *ast.FuncLit:
-			return false // a Wait in a function literal need not run before the function returns
-		case *ast.CallExpr:
-			// A function literal called on the spot runs before the call returns.
-			if lit, ok := ast.Unparen(n.Fun).(*ast.FuncLit); ok {
-				found = f.waitsOnEveryReturn(lit.Body, depth) || slices.ContainsFunc(n.Args, func(arg ast.Expr) bool {
-					return f.nodeWaits(arg, depth)
-				})
-				return false
-			}
-			found = f.mayBeWaitGroupWait(n, depth+1)
-		}
-		return !found
+		inner, ok := expr.(*ast.CallExpr)
+		return ok && f.mayBeWaitGroupWait(inner, depth+1)
 	})
-	return found
-}
-
-// dispatchedInterface returns the interface, or the constraint of the type parameter, whose dynamic value
-// the method selection selects is called on, following embedded struct fields; or nil if there is none.
-func dispatchedInterface(selection *types.Selection) *types.Interface {
-	t := selection.Recv()
-	index := selection.Index()
-	for _, i := range index[:len(index)-1] {
-		fields, ok := pointee(t).Underlying().(*types.Struct)
-		if !ok {
-			return nil
-		}
-		t = fields.Field(i).Type()
-	}
-	iface, _ := pointee(t).Underlying().(*types.Interface)
-	return iface
-}
-
-// waitGroupMethods are the signatures of the methods of a pointer to a [sync.WaitGroup], by name.
-var waitGroupMethods = map[string]*types.Signature{
-	"Add":  types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.Int])), nil, false),
-	"Done": types.NewSignatureType(nil, nil, nil, nil, nil, false),
-	"Wait": types.NewSignatureType(nil, nil, nil, nil, nil, false),
-	"Go": types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewParam(token.NoPos, nil, "",
-		types.NewSignatureType(nil, nil, nil, nil, nil, false))), nil, false),
-}
-
-// waitGroupCanSatisfy reports whether a pointer to a [sync.WaitGroup] has every method of iface
-// and is in its type set.
-func waitGroupCanSatisfy(iface *types.Interface) bool {
-	if !waitGroupInTypeSet(iface) {
-		return false
-	}
-	for method := range iface.Methods() {
-		want, ok := waitGroupMethods[method.Name()]
-		if !ok || !types.Identical(method.Signature(), want) {
-			return false
-		}
-	}
-	return true
-}
-
-// waitGroupInTypeSet reports whether the type terms of iface, a constraint such as interface{ *pool; Wait() },
-// allow a pointer to a [sync.WaitGroup]. An interface with methods only allows any type.
-func waitGroupInTypeSet(iface *types.Interface) bool {
-	if iface.IsMethodSet() {
-		return true
-	}
-	var allows func(t types.Type) bool
-	allows = func(t types.Type) bool {
-		switch t := t.Underlying().(type) {
-		case *types.Interface:
-			return waitGroupInTypeSet(t)
-		case *types.Union:
-			for term := range t.Terms() {
-				if allows(term.Type()) {
-					return true
-				}
-			}
-			return false
-		case *types.Pointer:
-			return isNamedType(types.Unalias(t.Elem()), "sync", "WaitGroup")
-		default:
-			return false
-		}
-	}
-	for embedded := range iface.EmbeddedTypes() {
-		if !allows(embedded) {
-			return false
-		}
-	}
-	return true
 }
 
 // sendsOn reports whether body sends on channel other than as a case of a select that has another case to take instead,
@@ -898,21 +744,13 @@ func (f *goroutineLeakFinder) callee(call *ast.CallExpr) *ast.FuncDecl {
 	if f.decls == nil {
 		f.decls = packageFuncDecls(f.file)
 	}
-	fun := call.Fun
-	// Explicit type arguments, as in genericSend[int](c, v), wrap the function name.
-	switch index := fun.(type) {
-	case *ast.IndexExpr:
-		fun = index.X
-	case *ast.IndexListExpr:
-		fun = index.X
-	}
-	switch fun := fun.(type) {
+	switch fun := call.Fun.(type) {
 	case *ast.Ident:
 		// The syntax is exact for a plain call: a local variable can shadow a package function of the same name.
 		if fun.Obj != nil && fun.Obj.Kind != ast.Fun {
 			return nil
 		}
-		return singleDecl(f.decls[fun.Name], "")
+		return singleFunc(f.decls[fun.Name])
 	case *ast.SelectorExpr:
 		receiver, ok := fun.X.(*ast.Ident)
 		if ok && receiver.Obj == nil && f.imports[receiver.Name] != "" {
@@ -920,28 +758,14 @@ func (f *goroutineLeakFinder) callee(call *ast.CallExpr) *ast.FuncDecl {
 		}
 		// A method: only types tell which one, as in w.s.send(c).
 		info := f.typesInfo()
-		switch obj := info.Uses[fun.Sel].(type) {
-		case *types.Func:
+		if obj, ok := info.Uses[fun.Sel].(*types.Func); ok {
 			// Origin is the generic method an instance was made from. The importer has its own file set, so
 			// the position of an imported method can equal that of a function here: the definition must match.
 			origin := obj.Origin()
 			if decl := f.declAt(origin.Pos()); decl != nil && info.Defs[decl.Name] == origin {
 				return decl
 			}
-			return nil
-		case nil:
-			// Unresolved, as with types from imports outside the standard library: guess from the syntax.
-		default:
-			return nil // a field of function type
 		}
-		if !ok || receiver.Obj == nil {
-			return nil
-		}
-		typeName := declaredTypeName(receiver.Obj)
-		if typeName == "" {
-			return nil
-		}
-		return singleDecl(f.decls[fun.Sel.Name], typeName)
 	}
 	return nil
 }
@@ -959,80 +783,11 @@ func (f *goroutineLeakFinder) declAt(pos token.Pos) *ast.FuncDecl {
 	return f.declsAt[pos]
 }
 
-// declaredTypeName returns the name of the type a parameter or variable was declared with, or initialized to
-// as in s := &T{}, or "" if unknown.
-//
-//nolint:staticcheck // TODO: ast.Object is deprecated
-func declaredTypeName(obj *ast.Object) string {
-	isObj := func(expr ast.Expr) bool {
-		ident, ok := expr.(*ast.Ident)
-		return ok && ident.Obj == obj
-	}
-	switch decl := obj.Decl.(type) {
-	case *ast.Field:
-		return localTypeName(decl.Type)
-	case *ast.ValueSpec:
-		if decl.Type != nil {
-			return localTypeName(decl.Type)
-		}
-		if i := slices.IndexFunc(decl.Names, func(name *ast.Ident) bool { return name.Obj == obj }); i >= 0 && len(decl.Values) == len(decl.Names) {
-			return constructedTypeName(decl.Values[i])
-		}
-	case *ast.AssignStmt:
-		if i := slices.IndexFunc(decl.Lhs, isObj); i >= 0 && len(decl.Rhs) == len(decl.Lhs) {
-			return constructedTypeName(decl.Rhs[i])
-		}
-	}
-	return ""
-}
-
-// constructedTypeName returns the name of the type in this package that expr builds with T{}, &T{} or new(T), or "".
-func constructedTypeName(expr ast.Expr) string {
-	switch e := expr.(type) {
-	case *ast.UnaryExpr:
-		if lit, ok := e.X.(*ast.CompositeLit); ok && e.Op == token.AND {
-			return localTypeName(lit.Type)
-		}
-	case *ast.CompositeLit:
-		return localTypeName(e.Type)
-	case *ast.CallExpr:
-		if astutils.IsIdent(e.Fun, "new") && len(e.Args) == 1 {
-			return localTypeName(e.Args[0])
-		}
-	}
-	return ""
-}
-
-// localTypeName returns the name of a type defined in this package, dropping any pointer and type arguments,
-// or "" if expr is not one.
-func localTypeName(expr ast.Expr) string {
-	for {
-		switch e := expr.(type) {
-		case *ast.Ident:
-			return e.Name
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.IndexListExpr:
-			expr = e.X
-		default:
-			return ""
-		}
-	}
-}
-
-// singleDecl returns the only function in decls with the given receiver type ("" for a plain function), or nil.
-func singleDecl(decls []*ast.FuncDecl, receiverType string) *ast.FuncDecl {
+// singleFunc returns the only function in decls that is not a method, or nil.
+func singleFunc(decls []*ast.FuncDecl) *ast.FuncDecl {
 	var match *ast.FuncDecl
 	for _, decl := range decls {
-		declReceiver := ""
 		if decl.Recv != nil {
-			declReceiver = typeparams.ReceiverType(decl)
-		}
-		if declReceiver != receiverType {
 			continue
 		}
 		if match != nil {
@@ -1078,56 +833,20 @@ func paramAt(funcType *ast.FuncType, index int) leakChannel {
 	return nil
 }
 
-// isUnbufferedMake reports whether call makes an unbuffered channel. The syntax settles a channel type and a size
-// written out; type information settles named types and constant sizes when it resolves them.
-func (f *goroutineLeakFinder) isUnbufferedMake(call *ast.CallExpr) bool {
+// isUnbufferedMake reports whether call makes an unbuffered channel with its type written out: make(chan T) or
+// make(chan T, 0). A size that is not a literal, as in make(chan T, n), is taken as a buffer.
+func (*goroutineLeakFinder) isUnbufferedMake(call *ast.CallExpr) bool {
 	if len(call.Args) == 0 || len(call.Args) > 2 {
 		return false
 	}
-	// The syntax is exact for types and sizes written out, as in most make calls.
-	switch call.Args[0].(type) {
-	case *ast.ArrayType, *ast.MapType:
-		return false
-	case *ast.ChanType:
-		if len(call.Args) == 1 {
-			return true
-		}
-		if size, ok := call.Args[1].(*ast.BasicLit); ok && size.Kind == token.INT {
-			// Zero can be written in other ways, as 0x0 or 00.
-			return constant.Sign(constant.MakeFromLiteral(size.Value, size.Kind, 0)) == 0
-		}
-	}
-	// A size computed at run time, as in make(chan int, n), makes a channel taken as buffered.
-	if len(call.Args) == 2 && !mayBeConstant(call.Args[1]) {
-		return false
-	}
-	// A named type, as in make(IntChan), or a size that is not a literal, as in make(chan int, zero).
-	info := f.typesInfo()
-	made, ok := info.Types[call.Args[0]]
-	if !ok || !made.IsType() {
-		return false
-	}
-	if _, isChan := made.Type.Underlying().(*types.Chan); !isChan {
+	if _, ok := call.Args[0].(*ast.ChanType); !ok {
 		return false
 	}
 	if len(call.Args) == 1 {
 		return true
 	}
-	size := info.Types[call.Args[1]].Value
-	return size != nil && constant.Sign(size) == 0
-}
-
-// mayBeConstant reports whether expr can be a constant expression: it calls nothing and names no local variable.
-func mayBeConstant(expr ast.Expr) bool {
-	return astutils.SeekNode[ast.Node](expr, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.CallExpr:
-			return true
-		case *ast.Ident:
-			return n.Obj != nil && n.Obj.Kind != ast.Con
-		}
-		return false
-	}) == nil
+	size, ok := call.Args[1].(*ast.BasicLit)
+	return ok && size.Value == "0"
 }
 
 // channelUses returns the receives from made's channel in body outside select cases, as receive expressions
@@ -1237,9 +956,7 @@ func setsLoopCondition(clause *ast.CommClause, loop ast.Stmt) bool {
 		if expr, ok := n.(ast.Expr); ok {
 			if access := fieldPath(expr); access.root != nil {
 				read = append(read, access)
-				// Reading s.a reads only that field of s, not all of it; the index of a[i] is read too.
-				_, isIndex := n.(*ast.IndexExpr)
-				return isIndex
+				return false // reading s.a reads only that field of s, not all of it
 			}
 		}
 		return true
@@ -1260,9 +977,6 @@ func setsLoopCondition(clause *ast.CommClause, loop ast.Stmt) bool {
 				return slices.ContainsFunc(s.Lhs, isRead)
 			case *ast.IncDecStmt:
 				return isRead(s.X)
-			case *ast.UnaryExpr:
-				// Taking the address, as in inc(&tries), lets the callee set it.
-				return s.Op == token.AND && isRead(s.X)
 			}
 			return false
 		}) != nil
@@ -1276,8 +990,7 @@ type fieldAccess struct {
 }
 
 // fieldPath returns the object of the variable expr names or selects fields from, such as s in s.a.b,
-// and the selected fields as ".a.b", or a nil root if expr is not such an expression. Dereferences and index
-// expressions count as fields named "*" and "[]", so *p is p with path ".*" and a[i].b is a with path ".[].b".
+// and the selected fields as ".a.b", or a nil root if expr is not such an expression.
 func fieldPath(expr ast.Expr) fieldAccess {
 	path := ""
 	for {
@@ -1289,12 +1002,6 @@ func fieldPath(expr ast.Expr) fieldAccess {
 			return fieldAccess{e.Obj, path}
 		case *ast.SelectorExpr:
 			path = "." + e.Sel.Name + path
-			expr = e.X
-		case *ast.StarExpr:
-			path = ".*" + path
-			expr = e.X
-		case *ast.IndexExpr:
-			path = ".[]" + path
 			expr = e.X
 		default:
 			return fieldAccess{}

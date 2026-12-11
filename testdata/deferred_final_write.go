@@ -518,14 +518,6 @@ func closeAfterNilCheckWithoutReturn(w io.Writer) (err error) {
 	return tw.Flush()
 }
 
-// Reported: a Close declared only to the blank identifier is not checked.
-func closeDeclaredBlank(w io.Writer) error {
-	tw := tar.NewWriter(w)
-	defer tw.Close() // MATCH /deferred tw.Close drops its error, though it writes the tar footer; check its error on the success path/
-	var _ = tw.Close()
-	return nil
-}
-
 // Reported: fallthrough reaches the error case while err is nil.
 func closeInErrorCaseByFallthrough(w io.Writer, done bool) (err error) {
 	tw := tar.NewWriter(w)

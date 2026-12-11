@@ -304,7 +304,7 @@ func addLitArgs(args map[*ast.Ident][]ast.Expr, lit *ast.FuncLit, callArgs []ast
 }
 
 // checkedFinalWrites returns the methods of the calls in body that could be final writes and whose result is used,
-// as in return tw.Close(): neither made as a statement or deferred, nor assigned or declared only to blank identifiers.
+// as in return tw.Close(): neither made as a statement or deferred, nor assigned only to blank identifiers.
 func checkedFinalWrites(body *ast.BlockStmt) []*ast.SelectorExpr {
 	dropped := map[ast.Expr]bool{}
 	var checked []*ast.SelectorExpr
@@ -316,8 +316,6 @@ func checkedFinalWrites(body *ast.BlockStmt) []*ast.SelectorExpr {
 			dropped[n.Call] = true
 		case *ast.AssignStmt:
 			dropBlankValues(dropped, n.Lhs, n.Rhs)
-		case *ast.ValueSpec:
-			dropBlankValues(dropped, identExprs(n.Names), n.Values)
 		case *ast.CallExpr:
 			if sel := finalWriteMethod(n); sel != nil && !dropped[n] {
 				checked = append(checked, sel)
@@ -328,7 +326,7 @@ func checkedFinalWrites(body *ast.BlockStmt) []*ast.SelectorExpr {
 	return checked
 }
 
-// dropBlankValues marks as dropped the values assigned or declared when all names are blank, as in _ = gw.Close().
+// dropBlankValues marks as dropped the values assigned when all names are blank, as in _ = gw.Close().
 func dropBlankValues(dropped map[ast.Expr]bool, names, values []ast.Expr) {
 	if slices.ContainsFunc(names, func(name ast.Expr) bool { return !astutils.IsIdent(name, "_") }) {
 		return

@@ -87,17 +87,6 @@ func timeout() error {
 	}
 }
 
-func hexZeroSize() error {
-	c := make(chan error, 0x0)
-	go func() { c <- errors.New("x") }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-time.After(time.Second) case; make c buffered or select on cancellation in the sender/
-	select {
-	case <-time.After(time.Second):
-		return errors.New("timeout")
-	case err := <-c:
-		return err
-	}
-}
-
 func closureParameter(ctx context.Context) error {
 	c := make(chan error, 0)
 	go func(prefix string, out chan<- error) { // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
@@ -911,23 +900,6 @@ again:
 	return <-c
 }
 
-type quietLogger struct{}
-
-func (quietLogger) Fatal(...any) {}
-
-func localShadowsLog(ctx context.Context) int {
-	log := quietLogger{}
-	c := make(chan int)
-	go func() { c <- 1 }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
-	select {
-	case <-ctx.Done():
-		log.Fatal("canceled")
-	case v := <-c:
-		return v
-	}
-	return 0
-}
-
 func nextValue() (int, error) { return 0, nil }
 
 func producerSendsErrorLast(ctx context.Context) error {
@@ -1160,19 +1132,6 @@ func receivedBeforeSecondSender(ctx context.Context) int {
 	}
 }
 
-func genericSend[T any](c chan T, v T) { c <- v }
-
-func explicitTypeArguments(ctx context.Context) int {
-	c := make(chan int)
-	go genericSend[int](c, 1) // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
-	select {
-	case v := <-c:
-		return v
-	case <-ctx.Done():
-		return 0
-	}
-}
-
 func receivedBeforeSenderSendsTwice(ctx context.Context) int {
 	c := make(chan int)
 	go func() { // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
@@ -1313,63 +1272,6 @@ func loopEndedByReceive(tick <-chan time.Time) int {
 		}
 	}
 	return v
-}
-
-func sendCountdown(c chan int, n int) {
-	if n > 0 {
-		c <- n
-		sendCountdown(c, n-1)
-	}
-}
-
-func recursiveSenderReceivedBefore(ctx context.Context) int {
-	c := make(chan int)
-	go sendCountdown(c, 3) // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
-	v := <-c
-	select {
-	case <-ctx.Done():
-		return v
-	case w := <-c:
-		return v + w
-	}
-}
-
-func sendAtBottom(c chan int, n int) {
-	if n > 0 {
-		sendAtBottom(c, n-1)
-	} else {
-		c <- n
-	}
-}
-
-func recursiveOnceSenderReceivedBefore(ctx context.Context) int {
-	c := make(chan int)
-	go sendAtBottom(c, 3)
-	v := <-c
-	select {
-	case <-ctx.Done():
-		return v
-	case w := <-c:
-		return v + w
-	}
-}
-
-func inc(n *int) { *n++ }
-
-// The timeout case sets the loop condition through a pointer, so the loop ends without receiving.
-func loopEndedThroughPointer(tick <-chan time.Time) int {
-	c := make(chan int)
-	go func() { c <- 1 }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-tick case; make c buffered or select on cancellation in the sender/
-	tries := 0
-	for tries < 3 {
-		select {
-		case v := <-c:
-			return v
-		case <-tick:
-			inc(&tries)
-		}
-	}
-	return 0
 }
 
 // The first sender sends once on every path, as its error branch returns, so v takes its value.
@@ -1515,54 +1417,6 @@ func loopSendersBeforeSelect(ctx context.Context, urls []string) int {
 	case <-ctx.Done():
 		return 0
 	}
-}
-
-func senderFallsThrough(ctx context.Context, x int) {
-	c := make(chan int)
-	go func() { // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-ctx.Done() case; make c buffered or select on cancellation in the sender/
-		switch x {
-		case 1:
-			c <- 1
-			fallthrough
-		case 2:
-			c <- 2
-		}
-	}()
-	<-c
-	select {
-	case <-c:
-	case <-ctx.Done():
-	}
-}
-
-// The case sets the variable the loop condition reads through a dereference, so the loop can end.
-func loopEndedThroughDeref(tick <-chan time.Time, done *bool) int {
-	c := make(chan int)
-	go func() { c <- 1 }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-tick case; make c buffered or select on cancellation in the sender/
-	for !*done {
-		select {
-		case v := <-c:
-			return v
-		case <-tick:
-			*done = true
-		}
-	}
-	return 0
-}
-
-// The case sets the element the loop condition reads, so the loop can end.
-func loopEndedThroughIndex(tick <-chan time.Time, flags []bool) int {
-	c := make(chan int)
-	go func() { c <- 1 }() // MATCH /goroutine can block forever sending on unbuffered channel c once the select takes the <-tick case; make c buffered or select on cancellation in the sender/
-	for !flags[0] {
-		select {
-		case v := <-c:
-			return v
-		case <-tick:
-			flags[0] = true
-		}
-	}
-	return 0
 }
 
 // The case changes the index the loop condition reads, not an element: the loop can still end.

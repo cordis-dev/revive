@@ -1334,10 +1334,9 @@ is assumed to run again until it receives, unless the case sets a variable the l
 so a bounded retry or poll loop that gives up after a counted number of passes is not reported.
 In `func main` of package `main`, returning ends the process, so only a channel made again before the `select` runs again counts as a leak,
 and goroutines started in a loop are reported only on a channel made again on each pass of an outer loop.
+Only a channel made with its type written out, as `make(chan T)` or `make(chan T, 0)`, counts as unbuffered.
 The rule uses type information to tell which method a call that is passed the channel reaches (`s.send(c)`),
-that a channel made with a named type (`make(results)`) or a constant size of zero
-(`make(chan int, zero)`) is unbuffered, that a `Wait` call is `sync.WaitGroup.Wait`, a method of the package that calls it,
-or `Wait()` on an interface or type parameter that a `*sync.WaitGroup` can satisfy,
+that a `Wait` call is `sync.WaitGroup.Wait` or a method of the package that calls it as one of its statements,
 and that `Fatal`, `Fatalf` or `Fatalln` on a `*log.Logger` exits the process.
 It type-checks a package only when one of its functions starts a goroutine and the syntax cannot settle one of these questions,
 and it falls back to the syntax where the type information is missing, as for types from outside the standard library:
