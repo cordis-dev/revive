@@ -31,6 +31,7 @@ warning-code = 1
 [rule.datarace]
 [rule.deep-exit]
 [rule.defer]
+[rule.deferred-final-write]
 [rule.dot-imports]
 [rule.duplicated-imports]
 [rule.early-return]

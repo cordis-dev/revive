@@ -25,6 +25,7 @@ List of all available rules.
 - [datarace](#datarace)
 - [deep-exit](#deep-exit)
 - [defer](#defer)
+- [deferred-final-write](#deferred-final-write)
 - [dot-imports](#dot-imports)
 - [duplicated-imports](#duplicated-imports)
 - [early-return](#early-return)
@@ -514,6 +515,87 @@ Configuration example:
 ```toml
 [rule.defer]
 arguments = [["call-chain", "loop"]]
+```
+
+## deferred-final-write
+
+_Go version_: 1.0.
+
+_Revive version_: unreleased.
+
+_Description_: Spots a deferred call that drops the error of the final write. If that write fails, as when the disk fills or the connection drops,
+the function still returns `nil`, and its caller reports success for a truncated archive or a transaction that was never stored.
+In a function whose last result is an `error`, the rule reports:
+
+- `defer w.Close()` where `w` is a `*gzip.Writer`, from `compress/gzip` or its drop-in replacement `github.com/klauspost/compress/gzip`,
+  whose `Close` writes the last compressed block and the trailer,
+  a `*tar.Writer`, whose `Close` writes the footer, or a `*zip.Writer`, whose `Close` writes the central directory;
+- `defer tx.Commit()` where `tx` is a `*sql.Tx`;
+- the same calls as a statement of a deferred function literal, as in `defer func() { tw.Close(); f.Close() }()`;
+- these calls on a type that embeds one of these, such as a `struct{ *sql.Tx }`.
+
+It does not report:
+
+- a call whose result is used, as in `defer func() { if err := gw.Close(); err != nil && retErr == nil { retErr = err } }()`,
+  or dropped on purpose, as in `_ = gw.Close()`;
+- a deferred call on a value whose `Close` or `Commit` the function also calls with the result used, as in `return tw.Close()`:
+  the deferred call then only cleans up on the error paths, and after the checked call it does nothing;
+- a call in a deferred function literal made only when the function's named error result is not `nil`,
+  as in `defer func() { if err != nil { tw.Close() } }()`, in the `else` branch of `if err == nil`,
+  in `case err != nil` of a `switch` without a tag or in the cases after `case err == nil`, or after `if err == nil { return }`:
+  the function returns an error anyway;
+- `Rollback`, readers such as `*gzip.Reader` and `*zip.ReadCloser`, `*os.File`, and any other type with a `Close` or `Commit` method;
+- functions that return no error, such as HTTP handlers, which have no caller to report the failure to.
+
+The rule uses type information to tell which type a `Close` or `Commit` call belongs to.
+It type-checks a package only when a function returning an error defers such a call,
+and it falls back to the syntax where the type information is missing, as for types from outside the standard library:
+there, a variable defined by `gzip.NewWriter`, `gzip.NewWriterLevel`, `tar.NewWriter` or `zip.NewWriter` is taken for the writer,
+and one defined by `tx, err := db.Begin()`, `BeginTx`, `Beginx` or `BeginTxx`, or by `tx := db.MustBegin()` or `MustBeginTx`,
+for a transaction, whatever its package.
+
+The rule accepts these misses:
+
+- a value of an interface type, such as an `io.WriteCloser` holding a `*gzip.Writer`;
+- a `Close` or `Commit` reached through a helper, as in `defer closeAll(tw, gw)`;
+- a `Close` or `Commit` returned from a deferred function literal or deferred inside one;
+- other writers from outside the standard library, such as `github.com/klauspost/pgzip`,
+  and a `github.com/klauspost/compress/gzip` writer not defined by `gzip.NewWriter` or `gzip.NewWriterLevel`, such as a parameter;
+- a `*sqlx.Tx` not defined by one of the calls above, such as a parameter;
+- a deferred call next to a checked one that does not run on every success path, as one made only on an error path.
+
+_Configuration_: N/A
+
+### Examples (deferred-final-write)
+
+Before (violation):
+
+```go
+func archive(w io.Writer, files []string) error {
+	gw := gzip.NewWriter(w)
+	defer gw.Close()
+	tw := tar.NewWriter(gw)
+	defer tw.Close()
+	return addFiles(tw, files)
+}
+```
+
+After (fixed):
+
+```go
+func archive(w io.Writer, files []string) error {
+	gw := gzip.NewWriter(w)
+	defer gw.Close() // only cleans up when an earlier step fails
+	tw := tar.NewWriter(gw)
+	defer tw.Close()
+	if err := addFiles(tw, files); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gw.Close()
+}
 ```
 
 ## dot-imports

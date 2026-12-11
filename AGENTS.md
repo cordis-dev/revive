@@ -4,6 +4,11 @@ Guidance for AI coding agents (Claude Code, Copilot, Cursor, Codex, etc.) workin
 
 Human contributors: see [CONTRIBUTING.md](CONTRIBUTING.md) and [DEVELOPING.md](DEVELOPING.md) first — this file is a complement, not a replacement.
 
+## Response Style
+
+- Answer in simple English. A single one-liner is the best outcome. If one line is not enough, use as few one-liners as possible.
+- Never write a wall of text. No sections, no long lists. Give the short answer and let me ask for detail.
+
 ## 1. What this project is
 
 `revive` is a fast, configurable, extensible Go linter.
