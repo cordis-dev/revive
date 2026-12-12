@@ -364,6 +364,12 @@ func f(a bool) {
 			src:  "package p\n\nfunc f(i int) {\n\tfor {\n\t\tfor range 3 {\n\t\t}\n\t\tswitch i {\n\t\tcase 1:\n\t\t\tbreak\n\t\t}\n\t}\n}\n",
 		},
 		{
+			name: "useless-break: function literal in a loop",
+			rule: &rule.UselessBreak{},
+			src:  "package p\n\nfunc f(c chan int) {\n\tfor {\n\t\tgo func() {\n\t\t\tselect {\n\t\t\tcase <-c:\n\t\t\t\tbreak\n\t\t\t}\n\t\t}()\n\t}\n}\n",
+			want: "package p\n\nfunc f(c chan int) {\n\tfor {\n\t\tgo func() {\n\t\t\tselect {\n\t\t\tcase <-c:\n\t\t\t}\n\t\t}()\n\t}\n}\n",
+		},
+		{
 			name: "var-declaration",
 			rule: &rule.VarDeclarationsRule{},
 			src:  "package p\n\nvar (\n\ta   int    = 0\n\tbcd string = \"\" // c\n\te   *int   = nil\n)\n",

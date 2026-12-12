@@ -19,7 +19,7 @@ func (*UselessBreak) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
 	}
 
 	astFile := file.AST
-	w := &lintUselessBreak{file, onFailure, false}
+	w := lintUselessBreak{file, onFailure, false}
 	ast.Walk(w, astFile)
 	return failures
 }
@@ -35,14 +35,18 @@ type lintUselessBreak struct {
 	inLoopBody bool
 }
 
-func (w *lintUselessBreak) Visit(node ast.Node) ast.Visitor {
+func (w lintUselessBreak) Visit(node ast.Node) ast.Visitor {
 	switch v := node.(type) {
 	case *ast.ForStmt:
-		w.walkLoopBody(v.Body)
+		w.inLoopBody = true // w is a copy, so this holds only for the nodes inside
+		ast.Walk(w, v.Body)
 		return nil
 	case *ast.RangeStmt:
-		w.walkLoopBody(v.Body)
+		w.inLoopBody = true
+		ast.Walk(w, v.Body)
 		return nil
+	case *ast.FuncLit:
+		w.inLoopBody = false // a break in it cannot be meant for a loop around it
 	case *ast.CommClause:
 		w.inspectCaseStatement(v.Body)
 		return nil
@@ -53,14 +57,7 @@ func (w *lintUselessBreak) Visit(node ast.Node) ast.Visitor {
 	return w
 }
 
-func (w *lintUselessBreak) walkLoopBody(body *ast.BlockStmt) {
-	outer := w.inLoopBody
-	w.inLoopBody = true
-	ast.Walk(w, body)
-	w.inLoopBody = outer
-}
-
-func (w *lintUselessBreak) inspectCaseStatement(body []ast.Stmt) {
+func (w lintUselessBreak) inspectCaseStatement(body []ast.Stmt) {
 	l := len(body)
 	if l == 0 {
 		return // empty body, nothing to do

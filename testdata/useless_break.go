@@ -44,6 +44,25 @@ func UselessBreaks() {
 		}
 	}
 
+	for {
+		go func() {
+			select {
+			case c:
+				break // MATCH /useless break in case clause/
+			}
+			for {
+				switch {
+				case c1:
+					break // MATCH /useless break in case clause (WARN: this break statement affects this switch or select statement and not the loop enclosing it)/
+				}
+			}
+		}()
+		switch {
+		case c1:
+			break // MATCH /useless break in case clause (WARN: this break statement affects this switch or select statement and not the loop enclosing it)/
+		}
+	}
+
 	switch val.Kind() {
 	case reflect.Array, reflect.Slice:
 		if val.Len() == 0 {
