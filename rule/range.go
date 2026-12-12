@@ -58,6 +58,7 @@ func (w *lintRanges) Visit(node ast.Node) ast.Visitor {
 		Confidence:      1,
 		Node:            rs.Value,
 		ReplacementLine: firstLineOf(w.file, &newRS, rs),
+		Fix:             w.file.NewFix(rs.Key.End(), rs.Value.End(), ""),
 	})
 
 	return w

@@ -33,7 +33,7 @@ func (e *IndentErrorFlowRule) Configure(arguments lint.Arguments) error {
 
 // Apply applies the rule to given file.
 func (e *IndentErrorFlowRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
-	return ifelse.Apply(e.checkIfElse, file.AST, ifelse.TargetElse, ifelse.Args{
+	return ifelse.Apply(e.checkIfElse, file, ifelse.TargetElse, ifelse.Args{
 		PreserveScope: e.preserveScope,
 		// AllowJump is not used by this rule
 	})

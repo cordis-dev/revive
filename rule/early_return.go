@@ -44,7 +44,7 @@ func (e *EarlyReturnRule) Configure(arguments lint.Arguments) error {
 
 // Apply applies the rule to given file.
 func (e *EarlyReturnRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
-	return ifelse.Apply(e.checkIfElse, file.AST, ifelse.TargetIf, ifelse.Args{
+	return ifelse.Apply(e.checkIfElse, file, ifelse.TargetIf, ifelse.Args{
 		PreserveScope: e.preserveScope,
 		AllowJump:     e.allowJump,
 	})

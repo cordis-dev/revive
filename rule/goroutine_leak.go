@@ -33,7 +33,7 @@ func (*GoroutineLeakRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failur
 	}
 	finder := &goroutineLeakFinder{
 		file:     file,
-		imports:  importPathsByName(file.AST),
+		imports:  astutils.ImportPathsByName(file.AST),
 		waits:    map[*ast.CallExpr]bool{},
 		reported: map[*ast.GoStmt]bool{},
 	}

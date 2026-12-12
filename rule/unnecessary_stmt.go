@@ -2,7 +2,6 @@ package rule
 
 import (
 	"go/ast"
-	"go/token"
 
 	"github.com/mgechev/revive/lint"
 )
@@ -17,7 +16,7 @@ func (*UnnecessaryStmtRule) Apply(file *lint.File, _ lint.Arguments) []lint.Fail
 		failures = append(failures, failure)
 	}
 
-	w := lintUnnecessaryStmtRule{onFailure}
+	w := lintUnnecessaryStmtRule{file: file, onFailure: onFailure}
 	ast.Walk(w, file.AST)
 	return failures
 }
@@ -28,11 +27,17 @@ func (*UnnecessaryStmtRule) Name() string {
 }
 
 type lintUnnecessaryStmtRule struct {
+	file      *lint.File
+	inLoop    bool
 	onFailure func(lint.Failure)
 }
 
 func (w lintUnnecessaryStmtRule) Visit(node ast.Node) ast.Visitor {
 	switch n := node.(type) {
+	case *ast.ForStmt, *ast.RangeStmt:
+		w.inLoop = true // w is a copy, so this holds only for the nodes inside
+	case *ast.FuncLit:
+		w.inLoop = false
 	case *ast.FuncDecl:
 		if n.Body == nil || n.Type.Results != nil {
 			return w
@@ -49,7 +54,7 @@ func (w lintUnnecessaryStmtRule) Visit(node ast.Node) ast.Visitor {
 		}
 
 		if len(rs.Results) == 0 {
-			w.newFailure(lastStmt, "omit unnecessary return statement")
+			w.newFailure(lastStmt, "omit unnecessary return statement", deleteStmtFix(w.file, lastStmt))
 		}
 
 	case *ast.SwitchStmt:
@@ -66,13 +71,8 @@ func (w lintUnnecessaryStmtRule) Visit(node ast.Node) ast.Visitor {
 		}
 
 		lastStmt := stmts[len(stmts)-1]
-		rs, ok := lastStmt.(*ast.BranchStmt)
-		if !ok {
-			return w
-		}
-
-		if rs.Tok == token.BREAK && rs.Label == nil {
-			w.newFailure(lastStmt, "omit unnecessary break at the end of case clause")
+		if isUnlabelledBreak(lastStmt) {
+			w.newFailure(lastStmt, "omit unnecessary break at the end of case clause", deleteBreakFix(w.file, lastStmt, w.inLoop))
 		}
 	}
 
@@ -95,14 +95,15 @@ func (w lintUnnecessaryStmtRule) checkSwitchBody(b *ast.BlockStmt) {
 		return
 	}
 
-	w.newFailure(b, "switch with only one case can be replaced by an if-then")
+	w.newFailure(b, "switch with only one case can be replaced by an if-then", nil)
 }
 
-func (w lintUnnecessaryStmtRule) newFailure(node ast.Node, msg string) {
+func (w lintUnnecessaryStmtRule) newFailure(node ast.Node, msg string, fix *lint.Fix) {
 	w.onFailure(lint.Failure{
 		Confidence: 1,
 		Node:       node,
 		Category:   lint.FailureCategoryStyle,
 		Failure:    msg,
+		Fix:        fix,
 	})
 }

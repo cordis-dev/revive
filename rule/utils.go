@@ -1,6 +1,8 @@
 package rule
 
 import (
+	"bytes"
+	"go/ast"
 	"go/token"
 	"regexp"
 	"strings"
@@ -19,6 +21,33 @@ func srcLine(src []byte, p token.Position) string {
 		hi++
 	}
 	return string(src[lo:hi])
+}
+
+// deleteStmtFix returns the fix that deletes a statement, the space before it and the semicolon after it,
+// or nil if a comment follows the statement on its line, or if code follows it that would move up to the line before,
+// which may end in a comment.
+func deleteStmtFix(file *lint.File, stmt ast.Stmt) *lint.Fix {
+	content := file.Content()
+	stmtStart, end := file.ToPosition(stmt.Pos()).Offset, file.ToPosition(stmt.End()).Offset
+	start := len(bytes.TrimRight(content[:stmtStart], " \t\r\n"))
+
+	line, _, _ := bytes.Cut(content[end:], []byte("\n"))
+	rest := bytes.TrimLeft(line, " \t\r;")
+	startsLine := bytes.Contains(content[start:stmtStart], []byte("\n"))
+	if bytes.HasPrefix(rest, []byte("/")) || startsLine && len(rest) > 0 {
+		return nil
+	}
+	end += bytes.LastIndexByte(line[:len(line)-len(rest)], ';') + 1
+	return &lint.Fix{Start: start, End: end}
+}
+
+// deleteBreakFix returns the fix that deletes a useless break at the end of a case, or nil if the case is in a loop:
+// the break may be meant for the loop, and deleting it would hide that bug.
+func deleteBreakFix(file *lint.File, stmt ast.Stmt, inLoop bool) *lint.Fix {
+	if inLoop {
+		return nil
+	}
+	return deleteStmtFix(file, stmt)
 }
 
 // isRuleOption returns true if arg and name are the same after normalization.

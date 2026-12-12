@@ -16,6 +16,7 @@ type AtomicRule struct{}
 func (*AtomicRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
 	var failures []lint.Failure
 	walker := atomic{
+		file:         file,
 		pkgTypesInfo: file.Pkg.TypesInfo(),
 		onFailure: func(failure lint.Failure) {
 			failures = append(failures, failure)
@@ -33,6 +34,7 @@ func (*AtomicRule) Name() string {
 }
 
 type atomic struct {
+	file         *lint.File
 	pkgTypesInfo *types.Info
 	onFailure    func(lint.Failure)
 }
@@ -88,9 +90,19 @@ func (w atomic) Visit(node ast.Node) ast.Visitor {
 					Confidence: 1,
 					Failure:    "direct assignment to atomic value",
 					Node:       n,
+					Fix:        w.fix(n, call, sel),
 				})
 			}
 		}
 	}
 	return w
+}
+
+// fix returns the fix that keeps only the call of the assignment: the call stores its result itself.
+// It returns nil if the assignment does more, as x += atomic.AddInt32(&x, 1) does, or if the call is not from sync/atomic.
+func (w atomic) fix(assign *ast.AssignStmt, call *ast.CallExpr, fun *ast.SelectorExpr) *lint.Fix {
+	if assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || !astutils.IsImportedPkg(w.file.AST, fun.X, "sync/atomic") {
+		return nil
+	}
+	return w.file.NewFix(assign.Pos(), call.Pos(), "")
 }

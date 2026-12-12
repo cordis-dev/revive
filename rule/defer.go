@@ -3,8 +3,6 @@ package rule
 import (
 	"fmt"
 	"go/ast"
-	"strconv"
-	"strings"
 
 	"github.com/mgechev/revive/internal/astutils"
 	"github.com/mgechev/revive/internal/config"
@@ -46,7 +44,7 @@ func (r *DeferRule) Apply(file *lint.File, _ lint.Arguments) []lint.Failure {
 	onFailure := func(failure lint.Failure) {
 		failures = append(failures, failure)
 	}
-	w := lintDeferRule{onFailure: onFailure, allow: r.allow, deferred: new(bool), imports: importPathsByName(file.AST)}
+	w := lintDeferRule{onFailure: onFailure, allow: r.allow, deferred: new(bool), imports: astutils.ImportPathsByName(file.AST)}
 
 	ast.Walk(w, file.AST)
 
@@ -207,23 +205,6 @@ func (w lintDeferRule) newFailure(msg string, node ast.Node, confidence float64,
 		Category:   cat,
 		Failure:    msg,
 	})
-}
-
-// importPathsByName maps the names under which packages are imported in the file to their import paths.
-func importPathsByName(file *ast.File) map[string]string {
-	imports := map[string]string{}
-	for _, imp := range file.Imports {
-		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			continue
-		}
-		name := path[strings.LastIndex(path, "/")+1:]
-		if imp.Name != nil {
-			name = imp.Name.Name
-		}
-		imports[name] = path
-	}
-	return imports
 }
 
 // exitSkippingDefers lists std functions that terminate the program without running deferred calls.

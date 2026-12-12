@@ -63,6 +63,7 @@ func (w lintIncrementDecrement) Visit(n ast.Node) ast.Visitor {
 		Node:       as,
 		Category:   lint.FailureCategoryUnaryOp,
 		Failure:    fmt.Sprintf("should replace %s with %s%s", w.file.Render(as), w.file.Render(as.Lhs[0]), suffix),
+		Fix:        w.file.NewFix(as.Lhs[0].End(), as.End(), suffix),
 	})
 	return w
 }

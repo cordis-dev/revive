@@ -91,19 +91,48 @@ func runRevive(logger *slog.Logger, extraRules ...revivelib.ExtraRule) (int, err
 	}
 	doneConfig("rules", len(conf.Rules))
 
-	revive, err := revivelib.New(
-		conf,
-		setExitStatus,
-		maxOpenFiles,
-		extraRules...,
-	)
+	newRevive := func() (*revivelib.Revive, error) {
+		return revivelib.New(
+			conf,
+			setExitStatus,
+			maxOpenFiles,
+			extraRules...,
+		)
+	}
+	revive, err := newRevive()
 	if err != nil {
 		return 0, err
 	}
+	if err := checkFixRules(conf); err != nil {
+		return 0, err
+	}
+	// Fail before -fix edits files whose remaining failures could then not be reported.
+	if _, err := config.GetFormatter(formatterName); err != nil {
+		return 0, err
+	}
 
-	failures, err := lintTargets(revive)
+	// -fix lints several times, but a paths file that is a pipe, such as /dev/stdin, can be read only once.
+	targets, err := targetsToLint()
 	if err != nil {
 		return 0, err
+	}
+	failures, err := lintTargets(revive, targets)
+	if err != nil {
+		return 0, err
+	}
+	var fixErr error
+	if fixFlag {
+		failures, fixErr = fixFailures(logger, failures, func() (<-chan lint.Failure, error) {
+			// This configures the rules again: package-naming checks each directory once per configuration.
+			revive, err := newRevive()
+			if err != nil {
+				return nil, err
+			}
+			return lintTargets(revive, targets)
+		})
+		if failures == nil {
+			return 0, fixErr
+		}
 	}
 
 	output, exitCode, err := revive.Format(formatterName, failures)
@@ -115,25 +144,29 @@ func runRevive(logger *slog.Logger, extraRules ...revivelib.ExtraRule) (int, err
 		fmt.Println(output)
 	}
 
-	return exitCode, nil
+	return exitCode, fixErr
 }
 
-// lintTargets lints the files -paths-file lists, or else the files and packages given as arguments.
-func lintTargets(revive *revivelib.Revive) (<-chan lint.Failure, error) {
-	files := flag.Args()
+// targetsToLint returns the files -paths-file lists, or else the files and packages given as arguments.
+func targetsToLint() ([]string, error) {
+	args := flag.Args()
+	if pathsFile == nil {
+		return args, nil
+	}
+	if len(args) > 0 {
+		return nil, errors.New("-paths-file cannot be combined with files or packages to lint")
+	}
+	return readPathsFile(*pathsFile)
+}
+
+// lintTargets lints what targetsToLint returned.
+func lintTargets(revive *revivelib.Revive, targets []string) (<-chan lint.Failure, error) {
 	if pathsFile != nil {
-		if len(files) > 0 {
-			return nil, errors.New("-paths-file cannot be combined with files or packages to lint")
-		}
-		files, err := readPathsFile(*pathsFile)
-		if err != nil {
-			return nil, err
-		}
-		return revive.LintFiles(files, excludePatterns)
+		return revive.LintFiles(targets, excludePatterns)
 	}
 
 	packages := []*revivelib.LintPattern{}
-	for _, file := range files {
+	for _, file := range targets {
 		packages = append(packages, revivelib.Include(file))
 	}
 	for _, file := range excludePatterns {
@@ -146,9 +179,12 @@ var (
 	configPath      string
 	excludePatterns revivelib.ArrayFlags
 	formatterName   string
-	versionFlag     bool
-	setExitStatus   bool
-	maxOpenFiles    int
+	fixFlag         bool
+	// fixRules are the rules whose failures -fix resolves, nil for all.
+	fixRules      []string
+	versionFlag   bool
+	setExitStatus bool
+	maxOpenFiles  int
 	// pathsFile is the -paths-file value, nil if the flag is not set. Set, even to an empty name
 	// (as an unset shell variable gives), the flag must name a paths file.
 	pathsFile *string
@@ -212,6 +248,8 @@ func initConfig() error {
 	const (
 		configUsage       = "path to the configuration TOML file, defaults to $XDG_CONFIG_HOME/revive.toml or $HOME/revive.toml, if present (i.e. -config myconf.toml)"
 		excludeUsage      = "list of globs which specify files to be excluded (i.e. -exclude foo/...)"
+		fixUsage          = "fix in place the failures that have a safe fix, and report only the others"
+		fixRulesUsage     = "comma-separated `rules` whose failures to fix, instead of those of all rules; implies -fix (e.g. -fix-rules range,use-any)"
 		formatterUsage    = "formatter to be used for the output (i.e. -formatter stylish)"
 		versionUsage      = "get revive version"
 		exitStatusUsage   = "set exit status to 1 if any issues are found, overwrites error-code and warning-code in config"
@@ -224,6 +262,14 @@ func initConfig() error {
 
 	flag.StringVar(&configPath, "config", defaultConfigPath, configUsage)
 	flag.Var(&excludePatterns, "exclude", excludeUsage)
+	flag.BoolVar(&fixFlag, "fix", false, fixUsage)
+	flag.Func("fix-rules", fixRulesUsage, func(names string) error {
+		fixFlag = true
+		for name := range strings.SplitSeq(names, ",") {
+			fixRules = append(fixRules, strings.TrimSpace(name))
+		}
+		return nil
+	})
 	flag.StringVar(&formatterName, "formatter", "", formatterUsage)
 	flag.BoolVar(&versionFlag, "version", false, versionUsage)
 	flag.BoolVar(&setExitStatus, "set_exit_status", false, exitStatusUsage)

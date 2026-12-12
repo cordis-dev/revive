@@ -50,6 +50,8 @@ var (
 	Go111 = goversion.Must(goversion.NewVersion("1.11"))
 	// Go115 is a constant representing the Go version 1.15.
 	Go115 = goversion.Must(goversion.NewVersion("1.15"))
+	// Go117 is a constant representing the Go version 1.17.
+	Go117 = goversion.Must(goversion.NewVersion("1.17"))
 	// Go118 is a constant representing the Go version 1.18.
 	Go118 = goversion.Must(goversion.NewVersion("1.18"))
 	// Go121 is a constant representing the Go version 1.21.

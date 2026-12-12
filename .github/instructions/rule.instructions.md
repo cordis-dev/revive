@@ -74,6 +74,9 @@ are the canonical examples; [`AGENTS.md`](../../AGENTS.md) §4 points here.
   The default `confidence` threshold is `0.8` (`config.DefaultConfidence`), so failures below it are hidden unless the user lowers the threshold;
   the test harness runs with threshold `0` and will not reveal this. Go below `0.8` only when that is intended.
 - Failure messages are concise and actionable.
+- A `lint.Failure` sets `Fix` only if the edit is safe: the code still compiles, does the same, and loses no comment. `revive -fix` applies it
+  without asking. An edit that may leave an import unused or missing is not safe. Cover it in `test/fix_test.go`, including the cases left unfixed,
+  and list the rule under "Automatic Fixes" in `README.md`.
 
 ## Typed vs untyped
 

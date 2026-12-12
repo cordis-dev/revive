@@ -23,10 +23,7 @@ func (*NDJSON) Format(failures <-chan lint.Failure, config lint.Config) (string,
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for failure := range failures {
-		obj := jsonObject{}
-		obj.Severity = failure.SeverityFor(&config)
-		obj.Failure = failure
-		err := enc.Encode(obj)
+		err := enc.Encode(newJSONObject(failure, &config))
 		if err != nil {
 			return "", err
 		}

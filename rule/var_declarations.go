@@ -96,6 +96,7 @@ func (w *lintVarDeclarations) Visit(node ast.Node) ast.Visitor {
 				Node:       rhs,
 				Category:   lint.FailureCategoryZeroValue,
 				Failure:    fmt.Sprintf("should drop = %s from declaration of var %s; it is the zero value", w.file.Render(rhs), v.Names[0]),
+				Fix:        w.zeroValueFix(v),
 			})
 			return nil
 		}
@@ -136,6 +137,19 @@ func (w *lintVarDeclarations) Visit(node ast.Node) ast.Visitor {
 		return nil
 	}
 	return w
+}
+
+// zeroValueFix returns the fix that drops the zero value of the declaration, or nil if the variable
+// may have an interface type: its zero value is nil, not 0 or "".
+func (w *lintVarDeclarations) zeroValueFix(v *ast.ValueSpec) *lint.Fix {
+	value := v.Values[0]
+	if !astutils.IsIdent(value, "nil") {
+		typ := w.file.Pkg.TypeOf(v.Type)
+		if !validType(typ) || types.IsInterface(typ) {
+			return nil
+		}
+	}
+	return w.file.NewFix(v.Type.End(), value.End(), "")
 }
 
 func validType(t types.Type) bool {

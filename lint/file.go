@@ -9,6 +9,8 @@ import (
 	"go/types"
 	"log/slog"
 	"math"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -165,6 +167,15 @@ func (f *File) lint(rules []Rule, config Config, failures chan Failure) error {
 			if failure.Node != nil {
 				failure.Position = ToFailurePosition(failure.Node.Pos(), failure.Node.End(), f)
 			}
+			switch {
+			case failure.Fix == nil:
+			case config.IgnoreGeneratedHeader && isGenerated(f.content): // without the option, generated files are not linted
+				failure.Fix = nil // the generator would undo it
+			case isVendored(f.Name):
+				failure.Fix = nil // the copy would no longer match its module
+			default:
+				failure.Fix.Filename, failure.Fix.Source = f.Name, f.content
+			}
 			filtered = append(filtered, failure)
 		}
 		currentFailures = f.filterFailures(filtered, disabledIntervals)
@@ -176,6 +187,38 @@ func (f *File) lint(rules []Rule, config Config, failures chan Failure) error {
 		}
 	}
 	return nil
+}
+
+// isVendored reports whether the file belongs to a package in a vendor directory of its module.
+// As for the go command, code directly in a directory named vendor is not vendored.
+func isVendored(filename string) bool {
+	dir := filepath.Dir(filename)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs // revive may run in the vendored package
+	}
+	inVendor := func(dir string) bool { return strings.Contains("/"+filepath.ToSlash(dir), "/vendor/") }
+	if !inVendor(dir) {
+		return false
+	}
+	modFile, err := retrieveModFile(dir)
+	if err != nil {
+		return true
+	}
+	modDir := filepath.Dir(modFile)
+	if inVendor(strings.TrimPrefix(dir, modDir)) {
+		return true
+	}
+	// The module itself is below a directory named vendor. It is a vendored copy if go mod vendor made that directory:
+	// for modules older than Go 1.17, it also copies the go.mod files.
+	for parent := filepath.Dir(modDir); parent != modDir; modDir, parent = parent, filepath.Dir(parent) {
+		if filepath.Base(parent) != "vendor" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(parent, "modules.txt")); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 type enableDisableConfig struct {

@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"bytes"
 	"go/ast"
 	"go/token"
 
@@ -62,6 +63,7 @@ func (w lintEmptyLines) checkStart(block *ast.BlockStmt) {
 		Node:       block,
 		Category:   lint.FailureCategoryStyle,
 		Failure:    "extra empty line at the start of a block",
+		Fix:        w.startFix(block),
 	})
 }
 
@@ -81,7 +83,33 @@ func (w lintEmptyLines) checkEnd(block *ast.BlockStmt) {
 		Node:       block,
 		Category:   lint.FailureCategoryStyle,
 		Failure:    "extra empty line at the end of a block",
+		Fix:        w.endFix(block),
 	})
+}
+
+// startFix returns the fix that deletes the empty lines after the opening brace of the block.
+func (w lintEmptyLines) startFix(block *ast.BlockStmt) *lint.Fix {
+	content := w.file.Content()
+	start := w.position(block.Lbrace).Offset
+	start += bytes.IndexByte(content[start:], '\n') + 1
+	text := bytes.TrimLeft(content[start:], " \t\r\n")
+	end := len(content) - len(text)
+	return w.deleteLines(start, bytes.LastIndexByte(content[:end], '\n')+1)
+}
+
+// endFix returns the fix that deletes the empty lines before the closing brace of the block.
+func (w lintEmptyLines) endFix(block *ast.BlockStmt) *lint.Fix {
+	content := w.file.Content()
+	end := bytes.LastIndexByte(content[:w.position(block.Rbrace).Offset], '\n') + 1
+	text := bytes.TrimRight(content[:end], " \t\r\n")
+	return w.deleteLines(len(text)+bytes.IndexByte(content[len(text):], '\n')+1, end)
+}
+
+func (lintEmptyLines) deleteLines(start, end int) *lint.Fix {
+	if start >= end {
+		return nil
+	}
+	return &lint.Fix{Start: start, End: end}
 }
 
 func (w lintEmptyLines) position(pos token.Pos) token.Position {

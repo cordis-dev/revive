@@ -48,6 +48,7 @@ If you disable them in the config file, revive will run over 6x faster than goli
     - [MegaLinter](#megalinter)
   - [Command Line Flags](#command-line-flags)
   - [Sample Invocations](#sample-invocations)
+  - [Automatic Fixes](#automatic-fixes)
   - [Comment Directives](#comment-directives)
   - [Configuration](#configuration)
   - [Custom Configuration](#custom-configuration)
@@ -242,6 +243,8 @@ See its [revive documentation page](https://megalinter.io/latest/descriptors/go_
 You can specify the files you want to exclude for linting either as package name (i.e. `github.com/mgechev/revive`),
 list them as individual files (i.e. `file.go`), directories (i.e. `./foo/...`), or any combination of the three.
 If no exclusion patterns are specified, `vendor/...` will be excluded by default.
+- `-fix` - fix in place the failures that have a safe fix, and report only the others. See [Automatic Fixes](#automatic-fixes).
+- `-fix-rules [RULES]` - comma-separated rules whose failures to fix, instead of those of all rules. It implies `-fix`.
 - `-formatter [NAME]` - formatter to be used for the output. The currently available formatters are:
 
   - `default` - will output the failures the same way that `golint` does.
@@ -267,6 +270,40 @@ revive -config revive.toml -exclude file1.go -exclude file2.go -formatter friend
 - `revive` will ignore `file1.go` and `file2.go`
 - The output will be formatted with the `friendly` formatter
 - The linter will analyze `github.com/mgechev/revive` and the files in `package`
+
+### Automatic Fixes
+
+With the `-fix` flag, `revive` edits the linted files to resolve the failures that have a safe fix, and reports the failures that remain:
+
+```shell
+revive -fix ./...
+```
+
+To fix only the failures of some rules, name them with `-fix-rules`. All failures that remain are still reported:
+
+```shell
+revive -fix-rules range,use-any ./...
+```
+
+A fix is safe if the code still compiles, does the same, and loses no comment. These rules have one, if you enable them:
+
+| Rule | Fix | Reported but not fixed |
+| --- | --- | --- |
+| `atomic` | `x = atomic.AddInt32(&x, 1)` to `atomic.AddInt32(&x, 1)` | `x += atomic.AddInt32(&x, 1)`, and assignments to more than one variable |
+| `comment-spacings` | adds the space after `//` | comments that start with other symbols or that a tool may read, such as `//nolint` |
+| `empty-lines` | deletes the empty lines | |
+| `increment-decrement` | `i += 1` to `i++` | |
+| `indent-error-flow`, `superfluous-else` | drops the `else` | blocks that use a variable of the `if` or declare a name used elsewhere |
+| `range` | `for i, _ := range s` to `for i := range s` | |
+| `redundant-build-tag` | deletes the `// +build` lines | redundant `//go:build` lines, and modules for Go older than 1.17 |
+| `unnecessary-format` | `fmt.Printf("a")` to `fmt.Print("a")`, also in `log` | other packages, methods, `fmt.Errorf`, and scanning functions |
+| `unnecessary-stmt` | deletes the `return` or `break` | `break` in a loop, which may be a bug, and `switch` with one case |
+| `use-any` | `interface{}` to `any` | files where `any` has another meaning |
+| `useless-break` | deletes the `break` | `break` in a loop, which may be a bug |
+| `var-declaration` | `var i int = 0` to `var i int` | redundant types, and zero values in an interface |
+
+Files formatted with `gofmt` stay formatted. Generated and vendored files are never fixed.
+If a file cannot be fixed, for example because it is read-only, `revive` fixes the others, reports as usual, and exits with status 1.
 
 ### Comment Directives
 
@@ -670,10 +707,12 @@ The unix formatter produces the same output as the default formatter but surroun
 ### JSON
 
 The `json` formatter produces output in JSON format.
+The `Fixable` property of a failure tells whether [`revive -fix`](#automatic-fixes) resolves it.
 
 ### NDJSON
 
 The `ndjson` formatter produces output in [`Newline Delimited JSON`](https://github.com/ndjson/ndjson-spec) format.
+Its objects have the same properties as those of the `json` formatter.
 
 ### Checkstyle
 

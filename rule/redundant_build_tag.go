@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
@@ -29,12 +30,13 @@ func (*RedundantBuildTagRule) Apply(file *lint.File, _ lint.Arguments) []lint.Fa
 
 	// The `// +build` tag is reported first: when a file carries both tags it is the only actionable finding,
 	// since dropping a `//go:build` line that `// +build` still backs up just makes gofmt add it again.
-	if comment, ok := redundantPlusBuildTag(comments); ok {
+	if i := redundantPlusBuildTag(comments); i >= 0 {
 		return []lint.Failure{{
 			Category:   lint.FailureCategoryStyle,
 			Confidence: 1,
-			Node:       comment,
+			Node:       comments[i],
 			Failure:    `The build tag "// +build" is redundant since Go 1.17 and can be removed`,
+			Fix:        deletePlusBuildFix(file, comments[i:]),
 		}}
 	}
 
@@ -88,6 +90,24 @@ func (*RedundantBuildTagRule) Name() string {
 	return "redundant-build-tag"
 }
 
+// deletePlusBuildFix returns the fix that deletes the `// +build` lines the comments start with. They go together,
+// since gofmt would restore the missing ones. It returns nil if the module supports Go versions that read only them.
+func deletePlusBuildFix(file *lint.File, comments []*ast.Comment) *lint.Fix {
+	if !file.Pkg.IsAtLeastGoVersion(lint.Go117) {
+		return nil
+	}
+	last := comments[0]
+	for _, comment := range comments[1:] {
+		if !constraint.IsPlusBuild(comment.Text) {
+			break
+		}
+		last = comment
+	}
+	start, end := file.ToPosition(comments[0].Pos()).Offset, file.ToPosition(last.Pos()).Offset
+	end += bytes.IndexByte(file.Content()[end:], '\n') + 1
+	return &lint.Fix{Start: start, End: end}
+}
+
 func buildConstraintComments(file *lint.File) []*ast.Comment {
 	var comments []*ast.Comment
 	for _, group := range file.AST.Comments {
@@ -101,20 +121,20 @@ func buildConstraintComments(file *lint.File) []*ast.Comment {
 	return comments
 }
 
-// redundantPlusBuildTag returns the `// +build` comment of a file when it follows a `//go:build` one,
-// which makes it redundant since Go 1.17.
-func redundantPlusBuildTag(comments []*ast.Comment) (*ast.Comment, bool) {
+// redundantPlusBuildTag returns the index of the first `// +build` comment that follows a `//go:build` one,
+// which makes it redundant since Go 1.17, or -1 if there is none.
+func redundantPlusBuildTag(comments []*ast.Comment) int {
 	hasGoBuild := false
-	for _, comment := range comments {
+	for i, comment := range comments {
 		switch {
 		case constraint.IsGoBuild(comment.Text):
 			hasGoBuild = true
-		case hasGoBuild && strings.HasPrefix(comment.Text, "// +build"):
-			return comment, true
+		case hasGoBuild && constraint.IsPlusBuild(comment.Text):
+			return i
 		}
 	}
 
-	return nil, false
+	return -1
 }
 
 // redundantFileNameConstraint reports whether the `//go:build` line is wholly or partly implied by the GOOS/GOARCH

@@ -55,7 +55,7 @@ func archive(w io.Writer) error {
 	if !ok {
 		t.Fatalf("declaration %T, want a function", file.Decls[1])
 	}
-	finder := &finalWriteFinder{info: &types.Info{}, imports: importPathsByName(file)}
+	finder := &finalWriteFinder{info: &types.Info{}, imports: astutils.ImportPathsByName(file)}
 	finder.checkBody(decl.Type, decl.Body)
 
 	got := make([]string, 0, len(finder.failures))

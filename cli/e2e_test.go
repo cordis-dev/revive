@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -31,6 +32,13 @@ type reviveResult struct {
 func runRevive(t *testing.T, homeConfig, xdgConfig string, args ...string) reviveResult {
 	t.Helper()
 
+	return runCmd(t, reviveCmd(t, homeConfig, xdgConfig, args...))
+}
+
+// reviveCmd returns the command that runs revive in testdata.
+func reviveCmd(t *testing.T, homeConfig, xdgConfig string, args ...string) *exec.Cmd {
+	t.Helper()
+
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatalf("getting executable: %v", err)
@@ -42,11 +50,17 @@ func runRevive(t *testing.T, homeConfig, xdgConfig string, args ...string) reviv
 	writeConfig(t, home, homeConfig)
 	writeConfig(t, xdg, xdgConfig)
 	cmd.Env = []string{"REVIVE_E2E_RUN_REVIVE=1", "HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + xdg}
+	return cmd
+}
+
+func runCmd(t *testing.T, cmd *exec.Cmd) reviveResult {
+	t.Helper()
+
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
-	err = cmd.Run()
+	err := cmd.Run()
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return reviveResult{
 			exitCode: exitErr.ExitCode(),
@@ -69,7 +83,13 @@ func writeConfig(t *testing.T, dir, content string) {
 	if content == "" {
 		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, "revive.toml"), []byte(content), 0o600); err != nil {
+	writeFile(t, filepath.Join(dir, "revive.toml"), content)
+}
+
+func writeFile(t *testing.T, name, content string) {
+	t.Helper()
+
+	if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -239,7 +259,7 @@ severity = "error"`,
 			name:       "help",
 			args:       []string{"-help"},
 			wantStdout: []string{"Example:"},
-			wantStderr: []string{"-config", "-exclude", "-formatter", "-max_open_files", "-paths-file", "-set_exit_status", "-version"},
+			wantStderr: []string{"-config", "-exclude", "-fix", "-fix-rules", "-formatter", "-max_open_files", "-paths-file", "-set_exit_status", "-version"},
 		},
 		{
 			name:       "json formatter",
@@ -262,6 +282,12 @@ severity = "error"`,
 			args:         []string{"-formatter", "unknown", "bad.go"},
 			wantExitCode: 1,
 			wantStderr:   []string{"unknown formatter unknown"},
+		},
+		{
+			name:         "unknown rule to fix",
+			args:         []string{"-fix-rules", "exported,unknown", "bad.go"},
+			wantExitCode: 1,
+			wantStderr:   []string{`cannot find rule to fix: "unknown"`},
 		},
 		{
 			name:         "unknown flag",
@@ -298,5 +324,155 @@ severity = "error"`,
 				}
 			}
 		})
+	}
+}
+
+func TestReviveFix(t *testing.T) {
+	const src = `package p
+
+func f(s []int) {
+	n := 0
+	for i, _ := range s {
+		n += 1
+	}
+	var m interface{} = nil
+	return
+}
+`
+	const allFixed = `package p
+
+func f(s []int) {
+	n := 0
+	for i := range s {
+		n++
+	}
+	var m any
+}
+`
+	const config = `
+[rule.increment-decrement]
+[rule.package-comments]
+[rule.range]
+[rule.unnecessary-stmt]
+[rule.use-any]
+[rule.var-declaration]
+`
+	const twoRulesFixed = `package p
+
+func f(s []int) {
+	n := 0
+	for i := range s {
+		n += 1
+	}
+	var m interface{} = nil
+}
+`
+	for name, tt := range map[string]struct {
+		args         []string
+		wantExitCode int
+		wantFailures int
+		wantStdout   string // substring
+		wantFile     string
+	}{
+		"not set": {wantFailures: 6, wantStdout: "should replace n += 1 with n++", wantFile: src},
+		"all rules": {
+			args:         []string{"-fix", "-set_exit_status"},
+			wantExitCode: 1, // for the failure that remains
+			wantFailures: 1,
+			wantStdout:   "should have a package comment",
+			wantFile:     allFixed,
+		},
+		"some rules, one not enabled": {
+			args:         []string{"-fix-rules", "range, unnecessary-stmt,atomic"},
+			wantFailures: 4,
+			wantStdout:   "should replace n += 1 with n++",
+			wantFile:     twoRulesFixed,
+		},
+		"some rules, flag repeated": {
+			args:         []string{"-fix-rules", "range", "-fix-rules", "unnecessary-stmt"},
+			wantFailures: 4,
+			wantStdout:   "should replace n += 1 with n++",
+			wantFile:     twoRulesFixed,
+		},
+		"unknown formatter": {
+			args:         []string{"-fix", "-formatter", "unknown"},
+			wantExitCode: 1,
+			wantFile:     src,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "p.go")
+			writeFile(t, file, src)
+			writeFile(t, filepath.Join(dir, "go.mod"), "module p\n\ngo 1.22\n")
+
+			got := runRevive(t, config, "", append(tt.args, file)...)
+			if strings.Count(got.stdout, "\n") != tt.wantFailures || !strings.Contains(got.stdout, tt.wantStdout) {
+				t.Errorf("stdout = %q, want %d failures with %q\nstderr: %s", got.stdout, tt.wantFailures, tt.wantStdout, got.stderr)
+			}
+			if got.exitCode != tt.wantExitCode {
+				t.Errorf("exit code = %d, want %d", got.exitCode, tt.wantExitCode)
+			}
+
+			content, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != tt.wantFile {
+				t.Errorf("got:\n%s\nwant:\n%s", content, tt.wantFile)
+			}
+		})
+	}
+}
+
+// The failures that remain are those of the last round, in which the files are linted again.
+func TestReviveFixReportsRemaining(t *testing.T) {
+	const config = "[rule.increment-decrement]\n[rule.package-naming]\n"
+	for name, tt := range map[string]struct {
+		args  []string
+		stdin string
+	}{
+		"file argument":             {args: []string{"p.go"}},
+		"paths file read only once": {args: []string{"-paths-file", "/dev/stdin"}, stdin: "p.go\x00"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tt.stdin != "" && runtime.GOOS == "windows" {
+				t.Skip("Windows has no /dev/stdin")
+			}
+			cmd := reviveCmd(t, config, "", append([]string{"-fix", "-set_exit_status"}, tt.args...)...)
+			cmd.Dir = t.TempDir()
+			cmd.Stdin = strings.NewReader(tt.stdin)
+			writeFile(t, filepath.Join(cmd.Dir, "p.go"), "package util\n\nfunc f(i int) {\n\ti += 1\n}\n")
+
+			got := runCmd(t, cmd)
+			if strings.Count(got.stdout, "\n") != 1 || !strings.Contains(got.stdout, "bad package name") {
+				t.Errorf("stdout = %q, want only the failure without a fix\nstderr: %s", got.stdout, got.stderr)
+			}
+			if got.exitCode != 1 {
+				t.Errorf("exit code = %d, want 1 for the failure that remains", got.exitCode)
+			}
+		})
+	}
+}
+
+func TestReviveFixReportsDespiteError(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write to a read-only file")
+	}
+	dir := t.TempDir()
+	name := filepath.Join(dir, "p.go")
+	if err := os.WriteFile(name, []byte("package p\n\nfunc f(i int) {\n\ti += 1\n}\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	got := runRevive(t, "[rule.increment-decrement]\n", "", "-fix", name)
+	if !strings.Contains(got.stdout, "should replace i += 1 with i++") {
+		t.Errorf("stdout = %q, want the failure that could not be fixed", got.stdout)
+	}
+	if !strings.Contains(got.stderr, "fixing "+name) {
+		t.Errorf("stderr = %q, want the error of the file", got.stderr)
+	}
+	if got.exitCode != 1 {
+		t.Errorf("exit code = %d, want 1", got.exitCode)
 	}
 }

@@ -12,8 +12,8 @@ import (
 // could be found.
 type CheckFunc func(Chain) (string, bool)
 
-// Apply evaluates the given Rule on if-else chains found within the given AST,
-// and returns the failures.
+// Apply evaluates the given Rule on if-else chains found within the given file,
+// and returns the failures. With [TargetElse], they have a fix that drops the else, if that is safe.
 //
 // Note that in if-else chain with multiple "if" blocks, only the "last" one is checked,
 // that is to say, given:
@@ -28,14 +28,15 @@ type CheckFunc func(Chain) (string, bool)
 //
 // Only the block following "bar" is linted. This is because the rules that use this function
 // do not presently have anything to say about earlier blocks in the chain.
-func Apply(check CheckFunc, node ast.Node, target Target, args Args) []lint.Failure {
-	v := &visitor{check: check, target: target}
+func Apply(check CheckFunc, file *lint.File, target Target, args Args) []lint.Failure {
+	v := &visitor{file: file, check: check, target: target}
 	v.args = args
-	ast.Walk(v, node)
+	ast.Walk(v, file.AST)
 	return v.failures
 }
 
 type visitor struct {
+	file     *lint.File
 	failures []lint.Failure
 	target   Target
 	check    CheckFunc
@@ -75,7 +76,7 @@ func (v *visitor) visitBlock(stmts []ast.Stmt, endKind BranchKind) {
 			ast.Walk(v, stmt)
 			continue
 		}
-		var chain Chain
+		chain := Chain{first: ifStmt}
 		if i == len(stmts)-1 {
 			chain.AtBlockEnd = true
 			chain.BlockEndKind = endKind
@@ -128,10 +129,15 @@ func (v *visitor) checkRule(ifStmt *ast.IfStmt, chain Chain) {
 		// onto its own line in case the body references it
 		msg += " (move short variable declaration to its own line if necessary)"
 	}
+	var fix *lint.Fix
+	if v.target == TargetElse {
+		fix = outdentElse(v.file, chain.first, ifStmt)
+	}
 	v.failures = append(v.failures, lint.Failure{
 		Category:   lint.FailureCategoryStyle,
 		Confidence: 1,
 		Node:       v.target.node(ifStmt),
 		Failure:    msg,
+		Fix:        fix,
 	})
 }

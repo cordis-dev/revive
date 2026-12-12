@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	goversion "github.com/hashicorp/go-version"
@@ -76,7 +75,7 @@ func (l *Linter) Lint(packages [][]string, ruleSet []Rule, config Config) (<-cha
 	failures := make(chan Failure)
 
 	doneVersions := timing.Track(l.logger, "go-version-detection")
-	perModVersions := map[string]*goversion.Version{}
+	perModVersions := map[string]*goversion.Version{} // by go.mod file, "" if there is none
 	modules := 0
 	perPkgVersions := make([]*goversion.Version, len(packages))
 	for n, files := range packages {
@@ -94,29 +93,23 @@ func (l *Linter) Lint(packages [][]string, ruleSet []Rule, config Config) (<-cha
 			return nil, err
 		}
 
-		alreadyKnownMod := false
-		for d, v := range perModVersions {
-			if strings.HasPrefix(dir, d) {
-				perPkgVersions[n] = v
-				alreadyKnownMod = true
-				break
+		// A module may contain others, so the module of one package does not tell that of the packages below it.
+		modFile, err := retrieveModFile(dir)
+		v, known := perModVersions[modFile]
+		if !known {
+			if err == nil {
+				v, err = goVersionFromModFile(modFile)
 			}
+			if err != nil {
+				// No luck finding the Go version of the module thus set the default one
+				v = defaultGoVersion
+				l.logger.Debug("go module not found, using the default Go version", "dir", dir, "version", v, "error", err)
+			} else {
+				modules++
+				l.logger.Debug("go module detected", "dir", filepath.Dir(modFile), "version", v)
+			}
+			perModVersions[modFile] = v
 		}
-		if alreadyKnownMod {
-			continue
-		}
-
-		d, v, err := detectGoMod(dir)
-		if err != nil {
-			// No luck finding the go.mod file thus set the default Go version
-			v = defaultGoVersion
-			d = dir
-			l.logger.Debug("go module not found, using the default Go version", "dir", dir, "version", v, "error", err)
-		} else {
-			modules++
-			l.logger.Debug("go module detected", "dir", d, "version", v)
-		}
-		perModVersions[d] = v
 		perPkgVersions[n] = v
 	}
 
@@ -226,33 +219,27 @@ func (l *Linter) lintPackage(
 	return pkg.lint(ruleSet, config, failures)
 }
 
-// detectGoMod looks for the go.mod file in dir and its parent directories.
-// It returns the directory containing the go.mod file and the Go version declared in it.
-// It returns an error if no go.mod file is found, or if it can't be read, parsed or has no Go version.
-func detectGoMod(dir string) (string, *goversion.Version, error) {
-	modFileName, err := retrieveModFile(dir)
-	if err != nil {
-		return "", nil, fmt.Errorf("%q doesn't seem to be part of a Go module", dir)
-	}
-
+// goVersionFromModFile returns the Go version declared in the go.mod file.
+// It returns an error if the file can't be read, parsed or has no Go version.
+func goVersionFromModFile(modFileName string) (*goversion.Version, error) {
 	mod, err := os.ReadFile(modFileName) //nolint:gosec // ignore G304: potential file inclusion via variable
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to read %q, got %w", modFileName, err)
+		return nil, fmt.Errorf("failed to read %q, got %w", modFileName, err)
 	}
 
 	modAst, err := modfile.ParseLax(modFileName, mod, nil)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to parse %q, got %w", modFileName, err)
+		return nil, fmt.Errorf("failed to parse %q, got %w", modFileName, err)
 	}
 
 	if modAst.Go == nil {
-		return "", nil, fmt.Errorf("%q does not specify a Go version", modFileName)
+		return nil, fmt.Errorf("%q does not specify a Go version", modFileName)
 	}
 
-	ver, err := goversion.NewVersion(modAst.Go.Version)
-	return filepath.Dir(modFileName), ver, err
+	return goversion.NewVersion(modAst.Go.Version)
 }
 
+// retrieveModFile returns the go.mod file of the module the directory belongs to: the one in dir or its nearest parent.
 func retrieveModFile(dir string) (string, error) {
 	const lookingForFile = "go.mod"
 	for {

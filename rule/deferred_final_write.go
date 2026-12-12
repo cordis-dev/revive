@@ -31,7 +31,7 @@ func (*DeferredFinalWriteRule) Apply(file *lint.File, _ lint.Arguments) []lint.F
 	if astutils.SeekNode[*ast.DeferStmt](file.AST, isReportableDefer) == nil && !mayDeferFinalWriteLitVar(file.AST) {
 		return nil
 	}
-	finder := &finalWriteFinder{file: file, imports: importPathsByName(file.AST)}
+	finder := &finalWriteFinder{file: file, imports: astutils.ImportPathsByName(file.AST)}
 	ast.Inspect(file.AST, func(node ast.Node) bool {
 		switch n := node.(type) {
 		case *ast.FuncDecl:

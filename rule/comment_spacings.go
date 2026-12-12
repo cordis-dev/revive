@@ -2,6 +2,8 @@ package rule
 
 import (
 	"fmt"
+	"go/ast"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -67,10 +69,28 @@ func (r *CommentSpacingsRule) Apply(file *lint.File, _ lint.Arguments) []lint.Fa
 				Confidence: 1,
 				Category:   lint.FailureCategoryStyle,
 				Failure:    "no space between comment delimiter and comment text",
+				Fix:        commentSpacingFix(file, comment),
 			})
 		}
 	}
 	return failures
+}
+
+// proseCommentRE matches a line comment that starts with a word, possibly the code of a commented-out line,
+// or with the bracket that closes a commented-out block.
+// It does not match //usr/bin/env, which makes a Go file an executable script, or //go-sumtype:decl.
+var proseCommentRE = regexp.MustCompile(`^//(\pL[^\s/:]*:?(\s|$)|[})])`)
+
+// toolCommentRE matches comments that tools read and that do not follow the syntax of directives.
+var toolCommentRE = regexp.MustCompile(`^//(nolint|nosec|noinspection|sys|sysnb)\b`)
+
+// commentSpacingFix returns the fix that adds the missing space, or nil if a tool may need the comment as it is.
+func commentSpacingFix(file *lint.File, comment *ast.Comment) *lint.Fix {
+	if !proseCommentRE.MatchString(comment.Text) || toolCommentRE.MatchString(comment.Text) {
+		return nil
+	}
+	offset := file.ToPosition(comment.Pos()).Offset + len("//")
+	return &lint.Fix{Start: offset, End: offset, NewText: " "}
 }
 
 // Name yields this rule name.

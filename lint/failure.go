@@ -79,6 +79,8 @@ type Failure struct {
 	Node            ast.Node        `json:"-"`
 	Confidence      float64         `json:"Confidence"`
 	ReplacementLine string          `json:"ReplacementLine"`
+	// Fix is the edit that resolves the failure, nil if there is no safe one.
+	Fix *Fix `json:"-"`
 }
 
 // GetFilename returns the filename.

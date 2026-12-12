@@ -22,16 +22,23 @@ type jsonObject struct {
 	Severity lint.Severity `json:"Severity"`
 	//nolint:embeddedstructfieldcheck // backward compatibility
 	lint.Failure `json:",inline"`
+	// Fixable reports whether revive -fix resolves the failure.
+	Fixable bool `json:"Fixable"`
+}
+
+func newJSONObject(failure lint.Failure, config *lint.Config) jsonObject {
+	return jsonObject{
+		Severity: failure.SeverityFor(config),
+		Failure:  failure,
+		Fixable:  failure.Fix != nil,
+	}
 }
 
 // Format formats the failures gotten from the lint.
 func (*JSON) Format(failures <-chan lint.Failure, config lint.Config) (string, error) {
 	var slice []jsonObject
 	for failure := range failures {
-		obj := jsonObject{}
-		obj.Severity = failure.SeverityFor(&config)
-		obj.Failure = failure
-		slice = append(slice, obj)
+		slice = append(slice, newJSONObject(failure, &config))
 	}
 	result, err := json.Marshal(slice)
 	if err != nil {

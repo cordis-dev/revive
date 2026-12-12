@@ -12,6 +12,8 @@ import (
 	"go/types"
 	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 // FuncSignatureIs returns true if the given func decl satisfies a signature characterized
@@ -122,6 +124,33 @@ func IsIdent(expr ast.Expr, ident string) bool {
 func IsPkgDotName(expr ast.Expr, pkg, name string) bool {
 	sel, ok := expr.(*ast.SelectorExpr)
 	return ok && IsIdent(sel.X, pkg) && IsIdent(sel.Sel, name)
+}
+
+// ImportPathsByName maps the names under which packages are imported in the file to their import paths.
+func ImportPathsByName(file *ast.File) map[string]string {
+	imports := map[string]string{}
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := path[strings.LastIndex(path, "/")+1:]
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		imports[name] = path
+	}
+	return imports
+}
+
+// IsImportedPkg returns true if the given expression is the name under which the file imports
+// the standard library package with the given path, false otherwise.
+func IsImportedPkg(file *ast.File, expr ast.Expr, pkgPath string) bool {
+	ident, ok := expr.(*ast.Ident)
+	if !ok || ident.Obj != nil { // a variable may be named as the package
+		return false
+	}
+	return ImportPathsByName(file)[ident.Name] == pkgPath
 }
 
 // IsPointerToPkgDotType returns true if typ is a pointer to the named type pkgPath.typeName.

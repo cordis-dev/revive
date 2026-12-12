@@ -38,7 +38,7 @@ func (*RetryRequestBodyRule) Apply(file *lint.File, _ lint.Arguments) []lint.Fai
 	if astutils.SeekNode[*ast.CallExpr](file.AST, func(node ast.Node) bool { return sentRequest(node) != nil }) == nil {
 		return nil
 	}
-	finder := &retryBodyFinder{file: file, imports: importPathsByName(file.AST)}
+	finder := &retryBodyFinder{file: file, imports: astutils.ImportPathsByName(file.AST)}
 	for _, decl := range file.AST.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
